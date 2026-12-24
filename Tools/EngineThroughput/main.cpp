@@ -46,16 +46,17 @@ constexpr std::uint32_t NOT_LIVE = UINT32_MAX;
 
 class LiveSet {
 public:
-    LiveSet() : pos_(ORDER_ID_LIMIT, NOT_LIVE) {}
-    bool contains(OrderId id) const { return pos_[id] != NOT_LIVE; }
+    bool contains(OrderId id) const { return id < pos_.size() && pos_[id] != NOT_LIVE; }
     std::size_t size() const { return ids_.size(); }
     bool empty() const { return ids_.empty(); }
     OrderId at(std::size_t i) const { return ids_[i]; }
     void add(OrderId id) {
+        if (id >= pos_.size()) pos_.resize(id + 1, NOT_LIVE);
         pos_[id] = static_cast<std::uint32_t>(ids_.size());
         ids_.push_back(id);
     }
     bool erase(OrderId id) {
+        if (id >= pos_.size()) return false;
         const std::uint32_t p = pos_[id];
         if (p == NOT_LIVE) return false;
         const OrderId last = ids_.back();
@@ -123,10 +124,6 @@ Stream generate(std::size_t count, std::size_t depth, std::uint64_t seed) {
             freeIds.pop_back();
             return id;
         }
-        if (nextFresh >= ORDER_ID_LIMIT) {
-            std::fprintf(stderr, "the stream needs more order ids than the book has\n");
-            std::exit(1);
-        }
         return nextFresh++;
     };
     auto submit = [&](OuchOrderCommand cmd) {
@@ -155,6 +152,7 @@ Stream generate(std::size_t count, std::size_t depth, std::uint64_t seed) {
             const char side = below(2) ? 'B' : 'S';
             cmd.type = CommandType::ENTER_ORDER;
             cmd.orderId = allocId();
+            token_from_id(cmd.orderId, cmd.orderToken); // the book finds orders by token
             cmd.firmId = static_cast<FirmId>(side == 'B' ? 1 + below(32) : 33 + below(32));
             cmd.buySellIndicator = side;
             if (action == Action::PASSIVE) {
@@ -177,13 +175,14 @@ Stream generate(std::size_t count, std::size_t depth, std::uint64_t seed) {
             if (!live.contains(cmd.orderId)) freeIds.push_back(cmd.orderId);
         } else if (action == Action::CANCEL) {
             cmd.type = CommandType::CANCEL_ORDER;
-            cmd.orderId = live.at(below(live.size()));
+            token_from_id(live.at(below(live.size())), cmd.orderToken);
             ++s.cancels;
             submit(cmd);
         } else {
             cmd.type = CommandType::REPLACE_ORDER;
-            cmd.orderId = live.at(below(live.size()));
+            token_from_id(live.at(below(live.size())), cmd.existingOrderToken);
             cmd.replacementOrderId = allocId();
+            token_from_id(cmd.replacementOrderId, cmd.orderToken);
             cmd.price = static_cast<Price>(30 + below(41));
             cmd.shares = static_cast<Quantity>(1 + below(100));
             cmd.orderType = ORDER_TYPE::LIMIT;
@@ -197,7 +196,7 @@ Stream generate(std::size_t count, std::size_t depth, std::uint64_t seed) {
     while (live.size() > 0) { // the cycle ends with an empty book
         OuchOrderCommand cmd{};
         cmd.type = CommandType::CANCEL_ORDER;
-        cmd.orderId = live.at(live.size() - 1);
+        token_from_id(live.at(live.size() - 1), cmd.orderToken);
         ++s.drains;
         submit(cmd);
     }
@@ -346,7 +345,13 @@ Outcome runEngine(const Stream& stream, double runSeconds, const Pins& pins) {
     pinThisThread(pins, pins.match);
     CountingPolicy policy;
     auto book = std::make_unique<OrderBook<CountingPolicy>>(policy);
-    return runInline(*book, stream, runSeconds, true, clockOverheadNs(), [&] { return policy.events; });
+    Outcome out = runInline(*book, stream, runSeconds, true, clockOverheadNs(), [&] { return policy.events; });
+    // Nothing here is ever idle, so every resize is done by the commands themselves: the worst case.
+    const LiveOrderIndex& index = book->live_orders();
+    std::printf("live-order index: %llu resizes (%llu finished all at once), %zu buckets at the end\n",
+        static_cast<unsigned long long>(index.resizes()), static_cast<unsigned long long>(index.forced_finishes()),
+        index.bucketCount());
+    return out;
 }
 
 Outcome runQueues(const Stream& stream, double runSeconds, const Pins& pins) {

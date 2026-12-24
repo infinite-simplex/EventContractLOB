@@ -7,6 +7,12 @@
 // spread), 15% IOC orders that cross up to ten ticks, 20% cancels and 10% replaces of tokens drawn from
 // the last 50,000 limit orders (many of them already filled or cancelled, as in a real stream). Bids use
 // firm ids 1-32 and asks 33-64, so self-trade prevention never ends a match early.
+//
+// With --deep-max N it also keeps a second set of resting orders that never trade: bids at 1-20 and asks at
+// 80-99, beyond anything the mix above reaches. Their number follows a triangle wave from 0 to N and back
+// every --deep-period-s seconds; up to one order in five is spent on entering them or cancelling one at
+// random to follow it. That makes a book whose size swings through a wide range, for watching what the
+// book's own bookkeeping does as it grows and shrinks. Without the flag the stream is the same as ever.
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -15,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -44,7 +51,9 @@ void printUsage() {
         "  --rate <orders/s>    default 10000\n"
         "  --duration-s <s>     default 30\n"
         "  --seed <n>           default 1337\n"
-        "  --drain-ms <ms>      keep reading acks this long after the last order, default 1000\n";
+        "  --drain-ms <ms>      keep reading acks this long after the last order, default 1000\n"
+        "  --deep-max <n>       also keep 0 to n resting orders that never trade (see above), default 0\n"
+        "  --deep-period-s <s>  how long one swing of that count from 0 to --deep-max and back takes, default 10\n";
 }
 
 Token makeToken(uint64_t n) {
@@ -56,7 +65,7 @@ Token makeToken(uint64_t n) {
 }
 
 struct Counts {
-    uint64_t limit{ 0 }, ioc{ 0 }, cancel{ 0 }, replace{ 0 };
+    uint64_t limit{ 0 }, ioc{ 0 }, cancel{ 0 }, replace{ 0 }, deepEnter{ 0 }, deepCancel{ 0 };
 };
 
 } // namespace
@@ -69,6 +78,8 @@ int main(int argc, char** argv) {
     double durationS = 30;
     uint64_t seed = 1337;
     int drainMs = 1000;
+    size_t deepMax = 0;
+    double deepPeriodS = 10;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -83,6 +94,8 @@ int main(int argc, char** argv) {
         else if (arg == "--duration-s") durationS = std::stod(next());
         else if (arg == "--seed") seed = std::stoull(next());
         else if (arg == "--drain-ms") drainMs = std::stoi(next());
+        else if (arg == "--deep-max") deepMax = std::stoul(next());
+        else if (arg == "--deep-period-s") deepPeriodS = std::stod(next());
         else if (arg == "--help") { printUsage(); return 0; }
         else {
             std::cerr << "Unknown argument: " << arg << "\n";
@@ -90,8 +103,8 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (rate <= 0 || durationS <= 0) {
-        std::cerr << "--rate and --duration-s must be positive.\n";
+    if (rate <= 0 || durationS <= 0 || deepPeriodS <= 0) {
+        std::cerr << "--rate, --duration-s and --deep-period-s must be positive.\n";
         return 1;
     }
 
@@ -159,6 +172,14 @@ int main(int argc, char** argv) {
         ++counts.limit;
     };
 
+    // The resting orders that never trade (--deep-max), by token; cancelled in random order.
+    std::vector<Token> deep;
+    deep.reserve(deepMax);
+    auto deepTarget = [&](double t) -> size_t {
+        const double phase = std::fmod(t / deepPeriodS, 1.0);
+        return static_cast<size_t>(static_cast<double>(deepMax) * (phase < 0.5 ? 2 * phase : 2 * (1 - phase)));
+    };
+
     const auto start = std::chrono::steady_clock::now();
     uint64_t sent = 0;
     std::vector<char> burst;
@@ -167,7 +188,27 @@ int main(int argc, char** argv) {
         if (elapsed >= durationS) break;
         const uint64_t due = static_cast<uint64_t>(elapsed * rate);
         burst.clear();
+        const size_t target = deepMax ? deepTarget(elapsed) : 0;
         for (; sent < due; ++sent) {
+            if (deepMax && deep.size() != target && below(5) == 0) {
+                if (deep.size() < target) {
+                    const char side = below(2) ? 'B' : 'S';
+                    const uint32_t price = static_cast<uint32_t>(side == 'B' ? 1 + below(20) : 80 + below(20));
+                    const Token t = makeToken(tokenCounter++);
+                    const auto frame = BuildOuchEnterOrderFrame(t.data(), side, static_cast<uint32_t>(1 + below(100)), symbol, price, 1, firmFor(side));
+                    burst.insert(burst.end(), frame.begin(), frame.end());
+                    deep.push_back(t);
+                    ++counts.deepEnter;
+                } else {
+                    const size_t at = below(deep.size());
+                    const auto frame = BuildOuchCancelOrderFrame(deep[at].data(), 0);
+                    burst.insert(burst.end(), frame.begin(), frame.end());
+                    deep[at] = deep.back();
+                    deep.pop_back();
+                    ++counts.deepCancel;
+                }
+                continue;
+            }
             const uint64_t draw = below(100);
             const size_t known = std::min(liveCount, LIVE_RING);
             if (draw < 55 || known == 0) {
@@ -217,6 +258,10 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(sent), sendSeconds, static_cast<double>(sent) / sendSeconds, rate,
         static_cast<unsigned long long>(counts.limit), static_cast<unsigned long long>(counts.ioc),
         static_cast<unsigned long long>(counts.cancel), static_cast<unsigned long long>(counts.replace));
+    if (deepMax) {
+        std::printf("deep orders (never trade): %llu entered, %llu cancelled, %zu left resting\n",
+            static_cast<unsigned long long>(counts.deepEnter), static_cast<unsigned long long>(counts.deepCancel), deep.size());
+    }
     std::printf("acks received:");
     for (const auto& [type, n] : acks) std::printf(" %c=%llu", type, static_cast<unsigned long long>(n));
     std::printf("\n");

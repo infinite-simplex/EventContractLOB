@@ -5,7 +5,7 @@
 A limit order book for binary-outcome event contracts (priced 0-100),
 speaking real NASDAQ OUCH 4.2 on ingress. Built on top of
 [DisruptorExchange](https://github.com/infinite-simplex/DisruptorExchange)'s
-Disruptor-style pipeline (Core v0.1.1, pinned in `CMakeLists.txt`) —
+Disruptor-style pipeline (Core v0.2.0, pinned in `CMakeLists.txt`) —
 replicated, leader-elected matching with real failover, a sequenced
 memory-mapped log with gap-fill retransmit — via CMake `FetchContent` rather
 than a copy or a submodule.
@@ -38,14 +38,22 @@ Design rationale and tradeoffs are written up in the
 
 - **Book depth:** 262,144 resting orders per side. Past that, the part of an order
   that would rest is rejected with `BOOK_FULL`; fills it already made stand.
-- **Order ids:** 10,000,000 per run (one counter, never reset). After that every
-  enter and replace is rejected with `ORDER_LIMIT_REACHED`.
-- **Order tokens:** the gateway remembers 1,835,008 distinct client order tokens per run,
-  one per enter and one per replace. Past that every new enter and replace is rejected with
-  `TOKEN_TABLE_FULL`; orders already registered can still be canceled or replaced. It logs a
-  warning at 50% and 80% full.
+- **Run length:** none. Nothing grows with the number of orders a run has seen:
+  - **Order ids** come from one 64-bit counter in the gateway and are never used
+    as an index, so they do not run out.
+  - **Order tokens** are resolved by the book, not the gateway. Each book keeps an
+    index of its resting orders only, by token, so an order leaves it when it is
+    filled, canceled or replaced. The index grows and shrinks with the book
+    (16,384 to 1,048,576 slots), resizing a little at a time, mostly while the
+    matching thread is idle, so a small book stays in cache.
+  - The gateway's **sequence store** is a ring (`--sequence-store-slots`), so it
+    bounds how far back a replica can ask for a retransmit, not how long a run lasts.
+- **Reused tokens:** a token is meant to name one live order. If a client reuses
+  the token of an order that is still resting, the token moves to the new order:
+  cancels and replaces reach the new one, and the older order keeps trading but
+  can no longer be named.
 
-The price, quantity and order-id checks run in the OUCH handler (a bad frame becomes a rejected
+The price and quantity checks run in the OUCH handler (a bad frame becomes a rejected
 command without dropping the connection) and again in the book, so nothing that
 bypasses the handler can rest an out-of-range order.
 
@@ -90,6 +98,8 @@ Configure with `-DBUILD_PERFORMANCE_SERVICE=ON`, then:
 ```bash
 Tools/load_test.sh 10000 30 build   # whole stack under OuchLoadGenerator: orders/s, seconds
 Tools/load_test.sh 200000 10 build tuned   # the same with the two load settings above
+GENERATOR_ARGS="--deep-max 200000 --deep-period-s 10" Tools/load_test.sh 500000 60 build tuned
+                                    # and with the book swinging between empty and 200,000 orders
 build/Tools/OrderBookBench/OrderBookBench   # the book alone: cost per trade against level depth
 Tools/bench_counters.sh 12 build    # what the two telemetry counters cost
 Tools/engine_throughput.sh 30 build # the engine alone: sustained orders/s, no gateway or sockets

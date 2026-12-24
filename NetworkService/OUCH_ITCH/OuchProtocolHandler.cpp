@@ -1,9 +1,6 @@
 #include "OuchProtocolHandler.hpp"
 #include "OUCH.hpp"
 
-#include <iostream>
-#include <iterator>
-#include <string>
 
 
 // ---- Wire-format helpers -------------------------------------------------
@@ -58,29 +55,6 @@ namespace {
 
 } // namespace
 
-bool OuchProtocolHandler::registerToken(const char orderToken[14], OrderId id) {
-    if (!m_orderTokenRegistry.insert(orderToken, id)) {
-        if (!m_fullWarningGiven) {
-            m_fullWarningGiven = true;
-            // One string per write: the egress thread prints to the same console.
-            std::cerr << ("[WARNING] Order token table is full (" + std::to_string(m_orderTokenRegistry.capacity())
-                + " tokens): new orders and replaces are rejected with TOKEN_TABLE_FULL.\n");
-        }
-        return false;
-    }
-
-    if (m_fillWarningsGiven < std::size(FILL_WARNING_PERCENT)) {
-        const size_t percent = FILL_WARNING_PERCENT[m_fillWarningsGiven];
-        if (m_orderTokenRegistry.size() * 100 >= m_orderTokenRegistry.capacity() * percent) {
-            ++m_fillWarningsGiven;
-            std::cerr << ("[WARNING] Order token table is " + std::to_string(percent) + "% full ("
-                + std::to_string(m_orderTokenRegistry.size()) + " of " + std::to_string(m_orderTokenRegistry.capacity())
-                + " tokens).\n");
-        }
-    }
-    return true;
-}
-
 // ---------------------------------------------------------------------------
 // Real NASDAQ OUCH 4.2 wire structs, from OUCH.hpp. Frame on the wire:
 //   [2B BE payloadLen][1B msgType]<rest of that OUCH.hpp struct>
@@ -100,78 +74,14 @@ bool OuchProtocolHandler::registerToken(const char orderToken[14], OrderId id) {
 //     that will never parse.
 //   - Well-formed frame, invalid content (unknown symbol, price outside
 //     [WORST_BID, WORST_ASK], shares outside (0, MAX_ORDER_QUANTITY] on an
-//     enter/replace, no order id left below ORDER_ID_LIMIT, no room in the token table): a real
-//     OuchOrderCommand can still be built.
+//     enter/replace): a real OuchOrderCommand can still be built.
 //     Returns totalFrameLen with type = CommandType::INVALID and flows
 //     through the normal OrderBook reject pipeline — same as CANCEL_ORDER's
 //     unknown-token case below, which is accepted, not rejected, at this
 //     layer.
 // ---------------------------------------------------------------------------
 
-// Token look-ahead. Every token hashes to a random bucket of a table far larger than the CPU
-// caches, so the lookup a frame needs is normally a trip to main memory. The gateway usually
-// holds many complete frames in one read buffer, so while this one is parsed the buckets the
-// next few will touch are already known: an enter inserts its token, a cancel resolves its
-// token, a replace resolves the existing token and inserts the replacement. Hinting them now
-// overlaps those memory trips with the parsing in between.
-//
-// Hints only. This reads bytes inside [0, availableLen) and changes no result, so it needs
-// no validation of its own: a frame it cannot make sense of simply ends the look-ahead, and
-// parseFrame() reports it when its turn comes.
-void OuchProtocolHandler::prefetchAhead(const char* buf, size_t availableLen, size_t currentLen) {
-    if (m_ahead == 0 || m_frontier < currentLen || m_frontier > availableLen) {
-        m_ahead = 0;
-        m_frontier = currentLen; // nothing prefetched yet: start right after the current frame
-    }
-    while (m_ahead < m_prefetchDistance) {
-        if (m_frontier + 3 > availableLen) break; // need the length and the type byte
-        const size_t payloadLen = readBE16(buf + m_frontier);
-        const size_t total = 2 + payloadLen;
-        if (m_frontier + total > availableLen) break; // that frame has not fully arrived yet
-        const char* body = buf + m_frontier + 2;      // the message type byte
-        switch (body[0]) {
-        case 'O':
-            if (payloadLen != sizeof(OUCHEnterOrder)) return;
-            m_orderTokenRegistry.prefetch(reinterpret_cast<const OUCHEnterOrder*>(body)->orderToken);
-            break;
-        case 'X':
-            if (payloadLen != sizeof(OUCHCancelOrder)) return;
-            m_orderTokenRegistry.prefetch(reinterpret_cast<const OUCHCancelOrder*>(body)->orderToken);            break;
-        case 'U': {
-            if (payloadLen != sizeof(OUCHReplaceOrder)) return;
-            const auto* wire = reinterpret_cast<const OUCHReplaceOrder*>(body);
-            m_orderTokenRegistry.prefetch(wire->existingOrderToken);
-            m_orderTokenRegistry.prefetch(wire->replacementOrderToken);
-            break;
-        }
-        default:
-            return; // not a frame this look-ahead understands: do not look past it
-        }
-        m_frontier += total;
-        ++m_ahead;
-    }
-}
-
 size_t OuchProtocolHandler::validateAndParse(const char* buf, size_t availableLen, OuchOrderCommand& outCmd) {
-    if (m_prefetchDistance != 0 && availableLen >= 2) {
-        const size_t currentLen = 2 + readBE16(buf);
-        if (currentLen <= availableLen) prefetchAhead(buf, availableLen, currentLen);
-    }
-    const size_t consumed = parseFrame(buf, availableLen, outCmd);
-    if (consumed == 0 || consumed == PARSE_FATAL_ERROR) {
-        m_ahead = 0; // no complete frame left in this buffer
-    } else if (m_ahead > 0) {
-        if (m_frontier >= consumed) {
-            m_frontier -= consumed; // the next frame is now the current one
-            --m_ahead;
-        } else {
-            m_ahead = 0;
-        }
-    }
-    return consumed;
-}
-
-size_t OuchProtocolHandler::parseFrame(const char* buf, size_t availableLen, OuchOrderCommand& outCmd) {
     constexpr size_t LENGTH_FIELD_SIZE = 2;
 
     if (availableLen < LENGTH_FIELD_SIZE) {
@@ -242,16 +152,6 @@ size_t OuchProtocolHandler::parseFrame(const char* buf, size_t availableLen, Ouc
         // consume them yet — intentionally not read. reinterpret_cast means
         // there's no manual offset to "skip past" them either.
 
-        if (m_nextOrderId >= ORDER_ID_LIMIT) {
-            outCmd.type = CommandType::INVALID;
-            outCmd.invalidReason = RejectReason::ORDER_LIMIT_REACHED;
-            return totalFrameLen;
-        }
-        if (!registerToken(outCmd.orderToken, m_nextOrderId)) {
-            outCmd.type = CommandType::INVALID;
-            outCmd.invalidReason = RejectReason::TOKEN_TABLE_FULL;
-            return totalFrameLen;
-        }
         outCmd.orderId = m_nextOrderId++;
 
         outCmd.type = CommandType::ENTER_ORDER;
@@ -267,10 +167,10 @@ size_t OuchProtocolHandler::parseFrame(const char* buf, size_t availableLen, Ouc
         std::memcpy(outCmd.orderToken, wire->orderToken, 14);
         outCmd.shares = readBE32(reinterpret_cast<const char*>(&wire->shares)); // 0 = cancel all remaining
 
-        // Not found (INVALID_ORDER_ID) is accepted, not rejected: a cancel
-        // racing a fill/earlier cancel is routine, not a protocol error.
-        // OrderBook's cancel path already no-ops safely on an unknown id.
-        outCmd.orderId = m_orderTokenRegistry.resolve(outCmd.orderToken);
+        // The book finds the order by token, and a token with no resting
+        // order is a no-op there: a cancel racing a fill or an earlier cancel
+        // is routine, not a protocol error.
+        outCmd.orderId = INVALID_ORDER_ID;
 
         outCmd.price = 0;
         outCmd.stockLocate = 0;
@@ -286,11 +186,10 @@ size_t OuchProtocolHandler::parseFrame(const char* buf, size_t availableLen, Ouc
         }
         const OUCHReplaceOrder* wire = reinterpret_cast<const OUCHReplaceOrder*>(buf + LENGTH_FIELD_SIZE);
 
-        // Not found (INVALID_ORDER_ID) is accepted, not rejected here — the
-        // same reasoning as CANCEL_ORDER: OrderBook rejects a replace that
-        // references an unknown order, this layer just resolves the token.
-        outCmd.orderId = m_orderTokenRegistry.resolve(wire->existingOrderToken);
-
+        // The book finds the existing order by token and rejects a replace
+        // whose token has no resting order, same as CANCEL_ORDER.
+        outCmd.orderId = INVALID_ORDER_ID;
+        std::memcpy(outCmd.existingOrderToken, wire->existingOrderToken, 14);
         std::memcpy(outCmd.orderToken, wire->replacementOrderToken, 14); // the NEW token
 
         outCmd.shares = readBE32(reinterpret_cast<const char*>(&wire->shares));
@@ -317,21 +216,9 @@ size_t OuchProtocolHandler::parseFrame(const char* buf, size_t availableLen, Ouc
         // consults cmd.orderType (it keeps the existing order's own type),
         // so there is nothing to map them to here.
 
-        // Eagerly minted and registered, same as ENTER_ORDER, even though
-        // the replace might still be rejected by OrderBook (e.g. the
-        // existing order wasn't found) — harmless either way, since an id
-        // that was never actually inserted just safely no-ops on any later
-        // lookup, same tolerant pattern OrderTokenRegistry already documents.
-        if (m_nextOrderId >= ORDER_ID_LIMIT) {
-            outCmd.type = CommandType::INVALID;
-            outCmd.invalidReason = RejectReason::ORDER_LIMIT_REACHED;
-            return totalFrameLen;
-        }
-        if (!registerToken(outCmd.orderToken, m_nextOrderId)) {
-            outCmd.type = CommandType::INVALID;
-            outCmd.invalidReason = RejectReason::TOKEN_TABLE_FULL;
-            return totalFrameLen;
-        }
+        // Eagerly minted, same as ENTER_ORDER, even though the replace might
+        // still be rejected by OrderBook (e.g. the existing order wasn't
+        // found): an id that never rests is simply never used again.
         outCmd.replacementOrderId = m_nextOrderId++;
 
         outCmd.stockLocate = 0;

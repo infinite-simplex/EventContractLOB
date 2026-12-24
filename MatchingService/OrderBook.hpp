@@ -2,6 +2,7 @@
 #include "OuchOrderCommand.hpp"
 #include "SPSCQueue.hpp"
 #include "Order.hpp"
+#include "LiveOrderIndex.hpp"
 #include "OrderEvent.hpp"
 #include <array>
 #include <vector>
@@ -18,9 +19,14 @@
 // transitively via OuchOrderCommand.hpp above) — shared with NetworkService's
 // ingress price validation, which must not link MatchingService.
 
-static constexpr std::size_t MAX_GLOBAL_ORDERS = ORDER_ID_LIMIT;
 static constexpr std::size_t MAX_LEVELS = 101u; // [0, 100] inclusive
 static constexpr std::size_t BOOK_POOL_SIZE = 262'144u;
+
+// A LiveOrderIndex::Ref names a resting order: its pool slot, with this bit set for the ask side.
+inline constexpr LiveOrderIndex::Ref ASK_REF_BIT = LiveOrderIndex::Ref{ 1 } << 31;
+static_assert(BOOK_POOL_SIZE < ASK_REF_BIT, "a pool slot must fit below the side bit");
+static_assert(2 * BOOK_POOL_SIZE <= LiveOrderIndex::DEFAULT_MAX_BUCKETS / 2,
+    "the index must hold every order both pools can rest without passing half full");
 
 class PriceLevel {
 public:
@@ -82,12 +88,12 @@ struct OrderBookBits {
 template <SIDE BookSideType, typename TelemetryPolicy>
 class BookSide {
 public:
-    explicit BookSide(std::vector<Order*>& globalOrderLookup, TelemetryPolicy& policy,
+    explicit BookSide(LiveOrderIndex& liveOrders, TelemetryPolicy& policy,
                        uint64_t& nextSequenceNumber, ExecutionId& nextMatchId) :
         m_order_pool(std::make_unique<Order[]>(BOOK_POOL_SIZE)),
         m_free_pool(std::make_unique<OrderId[]>(BOOK_POOL_SIZE)),
         m_policy(policy),
-        m_global_lookup(&globalOrderLookup),
+        m_live_orders(&liveOrders),
         m_next_sequence_number(nextSequenceNumber),
         m_next_match_id(nextMatchId)
     {
@@ -175,8 +181,17 @@ public:
     // Orders resting on this side: every pool slot not on the free list.
     [[nodiscard]] std::size_t resting_count() const noexcept { return BOOK_POOL_SIZE - m_free_top; }
 
-    // The caller checks has_free_slot() first and rejects what cannot rest.
-    void insert_order(Order& order, OrderEventType eventType = OrderEventType::ACCEPTED) {
+    // The index entry for this side's pool slot.
+    [[nodiscard]] static LiveOrderIndex::Ref ref_of(PoolIdx slot) noexcept {
+        if constexpr (BookSideType == SIDE::ASK) return slot | ASK_REF_BIT;
+        else return slot;
+    }
+
+    [[nodiscard]] Order& order_at(PoolIdx slot) noexcept { return m_order_pool[slot]; }
+
+    // The caller checks has_free_slot() first and rejects what cannot rest, and adds the order to the
+    // index. Returns the pool slot the order now rests in.
+    PoolIdx insert_order(Order& order, OrderEventType eventType = OrderEventType::ACCEPTED) {
         Price p = order.get_price();
         auto& priceLevel = m_price_levels[p];
 
@@ -206,7 +221,6 @@ public:
         priceLevel.m_resting_quantity += order.get_remaining_quantity();
         m_quantity += order.get_remaining_quantity();
 
-        (*m_global_lookup)[order.get_id()] = &pooled_order;
         m_policy.on_order_event(OrderEvent{
             .type{eventType},
             .timestamp{get_synced_time_ns()},
@@ -221,16 +235,16 @@ public:
             .match_id{0},
             .reject_reason{RejectReason::NONE}
             });
+        return static_cast<PoolIdx>(free_slot);
     }
 
 
-    void cancel_order(OrderId order_id) {
-        Order* order_ptr = (*m_global_lookup)[order_id];
-        if (!order_ptr) return;
+    // Removes the resting order in pool slot idx. The caller found it through the index and erases it there.
+    void cancel_order(PoolIdx idx) {
+        Order* order_ptr = &m_order_pool[idx];
 
         Price p = order_ptr->get_price();
         auto& priceLevel = m_price_levels[p];
-        OrderId idx = order_ptr->m_pool_idx;
 
         if (order_ptr->m_prev_idx != INVALID_IDX) {
             m_order_pool[order_ptr->m_prev_idx].m_next_idx = order_ptr->m_next_idx;
@@ -253,7 +267,6 @@ public:
             m_active_prices_mask.reset(p);
         }
         complete_trace(m_policy, order_ptr->m_telemetry_idx);
-        (*m_global_lookup)[order_id] = nullptr;
         m_free_pool[m_free_top++] = idx;
         m_policy.on_order_event(OrderEvent{
             .type{OrderEventType::CANCELED},
@@ -356,7 +369,7 @@ private:
                     priceLevel.m_tail = INVALID_IDX;
                 }
                 complete_trace(m_policy, topOrder.m_telemetry_idx);
-                (*m_global_lookup)[topOrder.get_id()] = nullptr;
+                m_live_orders->erase(topOrder.get_token_tag(), ref_of(static_cast<PoolIdx>(curr)));
                 m_free_pool[m_free_top++] = curr;
 
                 curr = priceLevel.m_head;
@@ -391,13 +404,12 @@ private:
     OrderBookBits m_active_prices_mask;
 
     // Heap-allocated via unique_ptr — BOOK_POOL_SIZE (262,144) Order/OrderId
-    // entries would be too large a stack frame here, same reasoning
-    // OrderTokenRegistry.hpp uses for its own table.
+    // entries would be too large a stack frame here.
     std::unique_ptr<Order[]> m_order_pool;
     std::unique_ptr<OrderId[]> m_free_pool;
     OrderId m_free_top{ BOOK_POOL_SIZE };
     TelemetryPolicy& m_policy; // Reference to parent policy
-    std::vector<Order*>* m_global_lookup{ nullptr };
+    LiveOrderIndex* m_live_orders{ nullptr }; // shared with the sibling BookSide; see LiveOrderIndex.hpp
     uint64_t& m_next_sequence_number;   // Shared with the sibling BookSide and OrderBook
     ExecutionId& m_next_match_id;       // Shared with the sibling BookSide
 };
@@ -410,9 +422,8 @@ public:
     OrderBook(TelemetryPolicy& policy, IGoodTillDayScheduler* gtdScheduler = nullptr)
         : m_telemetry_policy(policy)
         , m_gtd_scheduler(gtdScheduler)
-        , m_resting_orders(MAX_GLOBAL_ORDERS, nullptr)
-        , m_bid_book(m_resting_orders, policy, m_next_sequence_number, m_next_match_id)
-        , m_ask_book(m_resting_orders, policy, m_next_sequence_number, m_next_match_id)
+        , m_bid_book(m_live_orders, policy, m_next_sequence_number, m_next_match_id)
+        , m_ask_book(m_live_orders, policy, m_next_sequence_number, m_next_match_id)
     {
     }
 
@@ -422,6 +433,15 @@ public:
     // creating a construction-order cycle if the constructor were the only
     // injection point. Must be called before any command reaches this book.
     void set_gtd_scheduler(IGoodTillDayScheduler* scheduler) { m_gtd_scheduler = scheduler; }
+
+    // Called by Core's MatchingService while its input queue is empty: does a little of a live-order
+    // index resize, if one is under way, so commands rarely have to. A command that arrives meanwhile waits
+    // for at most these units (a few cache misses); outside a resize this is one branch.
+    static constexpr std::size_t IDLE_INDEX_UNITS = 4;
+    void on_idle() noexcept { m_live_orders.step(IDLE_INDEX_UNITS); }
+
+    // The live-order index, for stats and tests.
+    [[nodiscard]] const LiveOrderIndex& live_orders() const noexcept { return m_live_orders; }
 
 
     void submit_order(OuchOrderCommand& cmd) {
@@ -491,15 +511,10 @@ public:
             return;
         }
 
-        // insert_order writes the lookup table without a bounds check, so an id it has no slot for stops here.
-        if (cmd.type != CommandType::CANCEL_ORDER && cmd.orderId >= MAX_GLOBAL_ORDERS) {
-            reject_order(RejectReason::ORDER_LIMIT_REACHED, cmd.orderId, 0, cmd.sessionId,
-                cmd.buySellIndicator == 'B' ? SIDE::BID : SIDE::ASK, cmd.price, cmd.shares);
-            complete_trace(m_telemetry_policy, cmd.trace_id);
-            return;
-        }
-
         Order local_order = create_order_from_command(cmd);
+        // If this order rests, its index slot is written after matching: start loading it now.
+        if (cmd.type == CommandType::ENTER_ORDER) m_live_orders.prefetch(local_order.get_token_tag());
+        m_rested = false;
         match_order(local_order);
 
         // If the order didn't end up resting — filled completely, rejected
@@ -510,11 +525,11 @@ public:
         // CANCEL_ORDER is excluded: it already fully self-completes via
         // cancel_order's eviction of the target plus the cancel command's
         // own synthetic completion just below match_order() internally.
-        if (cmd.type != CommandType::CANCEL_ORDER && !exists(local_order.get_id())) {
+        if (cmd.type != CommandType::CANCEL_ORDER && !m_rested) {
             complete_trace(m_telemetry_policy, cmd.trace_id);
         }
 
-        if (m_gtd_scheduler && cmd.orderType == ORDER_TYPE::GOOD_TILL_DAY && exists(local_order.get_id())) {
+        if (m_gtd_scheduler && cmd.type == CommandType::ENTER_ORDER && cmd.orderType == ORDER_TYPE::GOOD_TILL_DAY && m_rested) {
             m_gtd_scheduler->schedule_cancel(cmd.orderToken, today_4pm_est_utc());
         }
     }
@@ -528,19 +543,13 @@ public:
             return;
         }
 
-        if (order.get_type() != ORDER_TYPE::CANCEL && order.get_id() >= MAX_GLOBAL_ORDERS) {
-            reject_order(RejectReason::ORDER_LIMIT_REACHED, order.get_id(), order.get_firm_id(), order.m_session_id,
-                order.get_side(), order.get_price(), order.get_initial_quantity());
-            complete_trace(m_telemetry_policy, order.m_telemetry_idx);
-            return;
-        }
-
+        m_rested = false;
         match_order(order);
 
         // Same reasoning as the OuchOrderCommand overload above — keep the
         // two submit_order entry points consistent rather than letting this
         // one silently diverge.
-        if (order.get_type() != ORDER_TYPE::CANCEL && !exists(order.get_id())) {
+        if (order.get_type() != ORDER_TYPE::CANCEL && !m_rested) {
             complete_trace(m_telemetry_policy, order.m_telemetry_idx);
         }
     }
@@ -575,7 +584,10 @@ public:
 private:
     TelemetryPolicy& m_telemetry_policy;
     IGoodTillDayScheduler* m_gtd_scheduler{ nullptr };
-    std::vector<Order*> m_resting_orders;
+    // Every resting order by token. Declared before the book sides, which keep a pointer to it.
+    LiveOrderIndex m_live_orders;
+    // Set when the order being processed comes to rest; read right after to decide whether its trace is done.
+    bool m_rested{ false };
     uint64_t m_next_sequence_number{ 1 };  // Shared across both book sides — one global event stream
     ExecutionId m_next_match_id{ 1 };      // Shared across both book sides — one id per trade, both legs
     BidBook m_bid_book;
@@ -612,7 +624,8 @@ private:
             cmd.buySellIndicator == 'B' ? SIDE::BID : SIDE::ASK,
             type,
             cmd.price,
-            cmd.shares);
+            cmd.shares,
+            cmd.orderToken); // ENTER: the new order's token; CANCEL: the token to cancel
         order.m_telemetry_idx = cmd.trace_id;
         order.m_session_id = cmd.sessionId;
         return order;
@@ -620,13 +633,14 @@ private:
 
     // A replace can change price/quantity but not the economic identity of
     // an order — side/firm/type are inherited from whatever's being
-    // replaced, same as real OUCH. cmd.orderId is the EXISTING order (see
-    // OuchOrderCommand's comment); cmd.replacementOrderId/cmd.orderToken
+    // replaced, same as real OUCH. cmd.existingOrderToken names the EXISTING
+    // order (see OuchOrderCommand's comment); cmd.replacementOrderId/cmd.orderToken
     // are the new order that results if this succeeds.
     void replace_order(OuchOrderCommand& cmd) {
-        Order* existing = (cmd.orderId < MAX_GLOBAL_ORDERS) ? m_resting_orders[cmd.orderId] : nullptr;
+        const std::uint32_t existingTag = LiveOrderIndex::tag_of(cmd.existingOrderToken);
+        const std::size_t existingAt = find_live(existingTag, cmd.existingOrderToken);
 
-        if (existing == nullptr) {
+        if (existingAt == LiveOrderIndex::NOT_FOUND) {
             m_telemetry_policy.on_order_event(OrderEvent{
                 .type{OrderEventType::REJECTED},
                 .timestamp{get_synced_time_ns()},
@@ -645,6 +659,9 @@ private:
             return;
         }
 
+        const LiveOrderIndex::Ref existingRef = m_live_orders.ref_at(existingAt);
+        Order* existing = &order_at(existingRef);
+
         // Same bound ENTER_ORDER's own price check uses — m_price_levels is
         // indexed directly by Price with no further bounds check.
         if (cmd.price > WORST_ASK) {
@@ -652,7 +669,7 @@ private:
                 .type{OrderEventType::REJECTED},
                 .timestamp{get_synced_time_ns()},
                 .sequence_number{m_next_sequence_number++},
-                .order_id{cmd.orderId},
+                .order_id{existing->get_id()},
                 .firm_id{existing->get_firm_id()},
                 .session_id{cmd.sessionId},
                 .side{existing->get_side()},
@@ -670,19 +687,12 @@ private:
         // exceed the enter limit; the existing order is left untouched, same
         // as the price reject above.
         if (!is_valid_order_quantity(cmd.shares)) {
-            reject_order(RejectReason::INVALID_QUANTITY, cmd.orderId, existing->get_firm_id(), cmd.sessionId,
+            reject_order(RejectReason::INVALID_QUANTITY, existing->get_id(), existing->get_firm_id(), cmd.sessionId,
                 existing->get_side(), cmd.price, cmd.shares);
             complete_trace(m_telemetry_policy, cmd.trace_id);
             return;
         }
 
-        // Checked before the cancel below, so a rejected replace leaves the original order resting.
-        if (cmd.replacementOrderId >= MAX_GLOBAL_ORDERS) {
-            reject_order(RejectReason::ORDER_LIMIT_REACHED, cmd.orderId, existing->get_firm_id(), cmd.sessionId,
-                existing->get_side(), cmd.price, cmd.shares);
-            complete_trace(m_telemetry_policy, cmd.trace_id);
-            return;
-        }
 
         // Capture before cancel() — it frees the pool slot existing points
         // to, so the pointer would dangle afterward.
@@ -690,36 +700,39 @@ private:
         FirmId firm = existing->get_firm_id();
         ORDER_TYPE type = existing->get_type();
 
-        cancel(cmd.orderId); // evicts + completes the existing order's own trace via cancel_order
+        m_live_orders.erase_at(existingAt);
+        cancel_ref(existingRef); // evicts + completes the existing order's own trace via cancel_order
 
-        Order replacement(cmd.replacementOrderId, firm, side, type, cmd.price, cmd.shares);
+        Order replacement(cmd.replacementOrderId, firm, side, type, cmd.price, cmd.shares, cmd.orderToken);
         replacement.m_telemetry_idx = cmd.trace_id;
         replacement.m_session_id = cmd.sessionId;
+        m_live_orders.prefetch(replacement.get_token_tag());
 
+        m_rested = false;
         limit(replacement, OrderEventType::REPLACED);
 
         // Only LIMIT/GTC/GTD/MODIFY orders can ever be found via
-        // m_resting_orders in the first place (IOC/MARKET/FOK never rest),
+        // m_live_orders in the first place (IOC/MARKET/FOK never rest),
         // so limit() — not the full match_order() type dispatch — is always
         // the right path for whatever type was inherited above.
-        if (!exists(replacement.get_id())) {
+        if (!m_rested) {
             complete_trace(m_telemetry_policy, cmd.trace_id);
         }
 
         // Same as ENTER_ORDER's own GTD scheduling below in submit_order — a
         // replacement that's still GOOD_TILL_DAY and ended up resting needs
         // its own fresh 4pm auto-cancel; the original order's now-stale
-        // schedule (under the old token) safely no-ops when it fires, since
-        // OrderTokenRegistry never repoints an old token and OrderId is
-        // never recycled, but it doesn't cover the replacement at all.
-        if (m_gtd_scheduler && type == ORDER_TYPE::GOOD_TILL_DAY && exists(replacement.get_id())) {
+        // schedule (under the old token) no-ops when it fires, since the old
+        // token left the index with the old order, but it doesn't cover the
+        // replacement at all.
+        if (m_gtd_scheduler && type == ORDER_TYPE::GOOD_TILL_DAY && m_rested) {
             m_gtd_scheduler->schedule_cancel(cmd.orderToken, today_4pm_est_utc());
         }
     }
 
     void match_order(Order& order) {
         if (order.get_type() == ORDER_TYPE::CANCEL) {
-            cancel(order.get_id());
+            cancel(order.get_token_tag(), order.get_token());
             // The cancel command's own trace (ingress -> engine_pop -> match_done
             // for this cancel operation itself), distinct from the target order's
             // trace (already closed out inside cancel_order, if it was found).
@@ -742,7 +755,7 @@ private:
             limit(order);
         }
         else if (order.get_type() == ORDER_TYPE::MODIFY) {
-            cancel(order.get_id());
+            cancel(order.get_token_tag(), order.get_token());
             limit(order);
         }
         else if (order.get_type() == ORDER_TYPE::MARKET) {
@@ -839,33 +852,43 @@ private:
     void rest_or_reject(Order& order, OrderEventType eventType) {
         const bool bid = order.get_side() == SIDE::BID;
         if (bid ? m_bid_book.has_free_slot() : m_ask_book.has_free_slot()) {
-            if (bid) {
-                m_bid_book.insert_order(order, eventType);
-            }
-            else {
-                m_ask_book.insert_order(order, eventType);
-            }
+            const LiveOrderIndex::Ref ref = bid ? BidBook::ref_of(m_bid_book.insert_order(order, eventType))
+                                                : AskBook::ref_of(m_ask_book.insert_order(order, eventType));
+            m_live_orders.insert_or_repoint(order.get_token_tag(), ref,
+                [&](LiveOrderIndex::Ref other) { return order_at(other).has_token(order.get_token()); });
+            m_rested = true;
             return;
         }
         reject_order(RejectReason::BOOK_FULL, order.get_id(), order.get_firm_id(), order.m_session_id,
             order.get_side(), order.get_price(), order.get_remaining_quantity());
     }
         
-    void cancel(OrderId orderId) {
-        if (orderId >= MAX_GLOBAL_ORDERS) return;
-        auto order_ptr = m_resting_orders[orderId];
-        if (order_ptr == nullptr) return;
-        if (order_ptr->get_side() == SIDE::BID) {
-            m_bid_book.cancel_order(orderId);
+    // Where the index holds the resting order with this token (and tag), or NOT_FOUND.
+    [[nodiscard]] std::size_t find_live(std::uint32_t tag, const char token[14]) noexcept {
+        return m_live_orders.find(tag, [&](LiveOrderIndex::Ref ref) { return order_at(ref).has_token(token); });
+    }
+
+    [[nodiscard]] Order& order_at(LiveOrderIndex::Ref ref) noexcept {
+        return (ref & ASK_REF_BIT) ? m_ask_book.order_at(ref & ~ASK_REF_BIT) : m_bid_book.order_at(ref);
+    }
+
+    void cancel_ref(LiveOrderIndex::Ref ref) {
+        if (ref & ASK_REF_BIT) {
+            m_ask_book.cancel_order(ref & ~ASK_REF_BIT);
         }
         else {
-            m_ask_book.cancel_order(orderId);
+            m_bid_book.cancel_order(ref);
         }
     }
 
-    bool exists(OrderId orderId) noexcept {
-        if (orderId >= MAX_GLOBAL_ORDERS) return false;
-        return m_resting_orders[orderId] != nullptr;
+    // Cancels the resting order with this token (whose tag is given). A token with no resting order is a
+    // no-op: a cancel racing a fill or an earlier cancel is routine.
+    void cancel(std::uint32_t tag, const char token[14]) {
+        const std::size_t at = find_live(tag, token);
+        if (at == LiveOrderIndex::NOT_FOUND) return;
+        const LiveOrderIndex::Ref ref = m_live_orders.ref_at(at);
+        m_live_orders.erase_at(at);
+        cancel_ref(ref);
     }
         
     void emit_canceled_remainder(Order& order) {

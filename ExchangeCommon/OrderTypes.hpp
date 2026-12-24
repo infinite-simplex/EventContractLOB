@@ -1,11 +1,13 @@
 #pragma once
+#include <cstdint>
 
 // Shared domain vocabulary between NetworkService (wire commands) and
 // MatchingService (the book) — lives here, not in MatchingService/Order.hpp,
 // so ExchangeCommon (which NetworkService and MatchingService both depend on)
 // never has to depend back on MatchingService.
 
-enum class ORDER_TYPE {
+// One byte each: they sit on every resting Order, which must fit one cache line.
+enum class ORDER_TYPE : std::uint8_t {
 	LIMIT,
 	CANCEL,
 	IMMEDIATE_OR_CANCEL,
@@ -17,7 +19,7 @@ enum class ORDER_TYPE {
 	NONE
 };
 
-enum class SIDE {
+enum class SIDE : std::uint8_t {
 	BID,
 	ASK,
 	NO_SIDE

@@ -8,10 +8,13 @@
 # "tuned" is Core's advice for load: the replicas spin 100 us after each datagram, and the gateway does not
 # print an "[egress]" line per event. Without it Core's defaults run.
 #
-# GATEWAY_ARGS, if set, is appended to the gateway's command line. A run longer than a few seconds at a
-# high rate outgrows the default token table and order ids, so it needs a build configured with a larger
-# -DEVENTCONTRACT_ORDER_ID_LIMIT and, for example:
-#   GATEWAY_ARGS="--token-table-buckets 33554432 --sequence-store-slots 8388608" Tools/load_test.sh 500000 60 build-long tuned
+# GATEWAY_ARGS, if set, is appended to the gateway's command line, and GENERATOR_ARGS to the load
+# generator's; GEN_BIN picks another generator binary (to drive an older build with today's generator).
+# The book tracks live orders only, so a run can last as long as wanted at any rate; a long one only needs
+# a sequence store big enough for the retransmit window wanted, for example:
+#   GATEWAY_ARGS="--sequence-store-slots 8388608" Tools/load_test.sh 500000 60 build tuned
+# and to swing the book between empty and 200,000 resting orders every 10 s as well:
+#   GENERATOR_ARGS="--deep-max 200000 --deep-period-s 10" GATEWAY_ARGS="--sequence-store-slots 8388608" Tools/load_test.sh 500000 60 build tuned
 #
 # Each window holds the commands whose traces completed in that second. The first three windows (the
 # book is still empty) and the last (partial) are left out. For every metric the summary gives, over
@@ -29,11 +32,12 @@ if [ "${4:-}" = "tuned" ]; then
     REPLICA_FLAGS=(--ingress-spin-us 100)
 fi
 read -r -a EXTRA_GATEWAY_FLAGS <<< "${GATEWAY_ARGS:-}"
+read -r -a EXTRA_GENERATOR_FLAGS <<< "${GENERATOR_ARGS:-}"
 
 NET_BIN="$BUILD_DIR/NetworkService/NetworkServiceApp"
 MATCH_BIN="$BUILD_DIR/MatchingService/MatchingServiceApp"
 PERF_BIN="$BUILD_DIR/PerformanceService/PerformanceServiceApp"
-GEN_BIN="$BUILD_DIR/Tools/OuchLoadGenerator/OuchLoadGenerator"
+GEN_BIN="${GEN_BIN:-$BUILD_DIR/Tools/OuchLoadGenerator/OuchLoadGenerator}"
 
 for bin in "$NET_BIN" "$MATCH_BIN" "$PERF_BIN" "$GEN_BIN"; do
     if [ ! -x "$bin" ]; then
@@ -76,7 +80,7 @@ for pid in "${PIDS[@]}"; do
 done
 
 echo "Workdir: $WORKDIR"
-"$GEN_BIN" --rate "$RATE" --duration-s "$SECONDS_RUN" --seed 1337 | tee "$WORKDIR/generator.txt"
+"$GEN_BIN" --rate "$RATE" --duration-s "$SECONDS_RUN" --seed 1337 "${EXTRA_GENERATOR_FLAGS[@]}" | tee "$WORKDIR/generator.txt"
 
 # Wait until both replicas have applied the same sequence number and it has stopped moving for 3 s
 # (they catch up after the load, through the gateway's retransmit server), at most 3 minutes.

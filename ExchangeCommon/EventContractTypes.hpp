@@ -26,14 +26,8 @@ constexpr bool is_valid_order_quantity(Quantity quantity) noexcept {
 
 using OrderId = std::uint64_t;
 constexpr OrderId INVALID_ORDER_ID = 0; // real ids are assigned starting at 1
-// Ids are minted in [1, ORDER_ID_LIMIT). The book's lookup table has one slot per id,
-// so an order with an id at or past this is rejected before it can reach the book.
-// The gateway and the replicas must agree on it, so it is a build setting, not a flag:
-// configure with -DEVENTCONTRACT_ORDER_ID_LIMIT=<n> (see ExchangeCommon/CMakeLists.txt).
-#ifndef EVENTCONTRACT_ORDER_ID_LIMIT
-#define EVENTCONTRACT_ORDER_ID_LIMIT 10000000
-#endif
-constexpr OrderId ORDER_ID_LIMIT = EVENTCONTRACT_ORDER_ID_LIMIT;
+// The gateway mints ids from 1 upwards and never reuses one. Nothing is indexed by id (the book finds orders
+// by token), so ids never run out: 64 bits last over a million years at a million orders per second.
 using ExecutionId = std::uint64_t;
 using FirmId = std::uint32_t;
 using PoolIdx = std::uint32_t;

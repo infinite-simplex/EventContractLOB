@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
     std::cout.setf(std::ios_base::unitbuf);
 
     // Heap-allocated: these ring buffers are too large to sit safely on
-    // main's stack frame (same reasoning as OrderTokenRegistry's table).
+    // main's stack frame.
     // inboundQueue uses SPSCQueue's default capacity (1024) because
     // MatchingService<TCommand> and MulticastIngressReceiver<TCommand> are
     // only templated on TCommand, not on queue capacity, and both hardcode
@@ -134,6 +134,9 @@ int main(int argc, char** argv) {
                       << " best ask=" << static_cast<int>(book.get_best_ask())
                       << " resting bids=" << book.get_resting_bids()
                       << " asks=" << book.get_resting_asks()
+                      << " index buckets=" << book.live_orders().bucketCount()
+                      << " resizes=" << book.live_orders().resizes()
+                      << " forced=" << book.live_orders().forced_finishes()
                       << " leader=" << (heartbeatClient.isLeader() ? "yes" : "no")
                       << " epoch=" << heartbeatClient.currentEpoch()
                       << " applied=" << matcher.lastAppliedSeq()

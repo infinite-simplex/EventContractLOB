@@ -9,7 +9,6 @@
 #include "OrderEventFrame.hpp"
 #include "OUCH.hpp"
 #include "SymbolRegistry.hpp"
-#include "OrderTokenRegistry.hpp"
 #include "GtdCancelService.hpp"
 #include "NetworkConfig.hpp"
 #include "OuchOrderCommand.hpp"
@@ -18,6 +17,8 @@
 #include <array>
 #include <cstdio>
 #include <random>
+#include <string>
+#include <unordered_map>
 #include <vector>
 #include <limits>
 #include <cstring>
@@ -663,13 +664,16 @@ OuchOrderCommand make_enter_order_command(OrderId orderId, const char orderToken
 
 // side/firmId/orderType are deliberately left default — REPLACE_ORDER
 // doesn't carry them on the wire either (OrderBook::replace_order inherits
-// them from the existing order instead, same as real OUCH).
-OuchOrderCommand make_replace_order_command(OrderId existingOrderId, OrderId newOrderId,
+// them from the existing order instead, same as real OUCH). The order being
+// replaced is named by its token, as on the wire; orderId stays invalid, as
+// the gateway leaves it.
+OuchOrderCommand make_replace_order_command(const char existingOrderToken[14], OrderId newOrderId,
     const char newOrderToken[14], Quantity shares, Price price) {
     OuchOrderCommand cmd{};
     cmd.trace_id = static_cast<TraceId>(newOrderId); // this replace command's own trace
-    cmd.orderId = existingOrderId;
+    cmd.orderId = INVALID_ORDER_ID;
     cmd.replacementOrderId = newOrderId;
+    std::memcpy(cmd.existingOrderToken, existingOrderToken, 14);
     cmd.price = price;
     cmd.shares = shares;
     cmd.stockLocate = 0;
@@ -678,10 +682,9 @@ OuchOrderCommand make_replace_order_command(OrderId existingOrderId, OrderId new
     return cmd;
 }
 
-// orderId is the id already resolved from orderToken (mirroring what
-// OuchProtocolHandler's CANCEL_ORDER case does via OrderTokenRegistry::resolve
-// before OrderBook ever sees the command) — pass INVALID_ORDER_ID to simulate
-// an unresolved/unknown token, same as the wire path's tolerant behavior.
+// The book finds the order to cancel by orderToken alone; orderId is carried
+// along but unused (the gateway sends INVALID_ORDER_ID). A token with no
+// resting order is a no-op, same as the wire path's tolerant behavior.
 OuchOrderCommand make_cancel_order_command(TraceId traceId, OrderId orderId, const char orderToken[14]) {
     OuchOrderCommand cmd{};
     cmd.trace_id = traceId;
@@ -741,7 +744,7 @@ TEST_F(GoodTillDayTest, ReplaceOfGoodTillDayOrderReschedulesAutoCancelUnderNewTo
     events.clear();
 
     const char newToken[14] = "GTD-NEWTOK001";
-    auto replace = make_replace_order_command(1, 2, newToken, 75, 60);
+    auto replace = make_replace_order_command(oldToken, 2, newToken, 75, 60);
     auto before = today_4pm_est_utc();
     LOB.submit_order(replace);
     auto after = today_4pm_est_utc();
@@ -897,7 +900,7 @@ TEST_F(MatchingEngineTest, ReplaceWithZeroQuantityIsRejectedAndLeavesTheOriginal
     events.clear();
     traces.clear();
 
-    auto replace = make_replace_order_command(1, 2, "REPL-ZERO0002", 0, 60);
+    auto replace = make_replace_order_command("REPL-ZERO0001", 2, "REPL-ZERO0002", 0, 60);
     LOB.submit_order(replace);
 
     ASSERT_EQ(size_t(1), events.size());
@@ -915,7 +918,7 @@ TEST_F(MatchingEngineTest, ReplaceAboveMaxQuantityIsRejectedAndLeavesTheOriginal
 
     events.clear();
 
-    auto replace = make_replace_order_command(1, 2, "REPL-BIG00002", MAX_ORDER_QUANTITY + 1, 60);
+    auto replace = make_replace_order_command("REPL-BIG00001", 2, "REPL-BIG00002", MAX_ORDER_QUANTITY + 1, 60);
     LOB.submit_order(replace);
 
     ASSERT_EQ(size_t(1), events.size());
@@ -926,7 +929,7 @@ TEST_F(MatchingEngineTest, ReplaceAboveMaxQuantityIsRejectedAndLeavesTheOriginal
 
     // The limit is inclusive here too: a replace to exactly MAX goes through.
     events.clear();
-    auto atLimit = make_replace_order_command(1, 3, "REPL-BIG00003", MAX_ORDER_QUANTITY, 60);
+    auto atLimit = make_replace_order_command("REPL-BIG00001", 3, "REPL-BIG00003", MAX_ORDER_QUANTITY, 60);
     LOB.submit_order(atLimit);
 
     ASSERT_EQ(size_t(2), events.size());
@@ -1002,7 +1005,7 @@ TEST_F(MatchingEngineTest, ReplaceStillRestsAtNewPriceAndQuantity) {
 
     events.clear();
 
-    auto replace = make_replace_order_command(1, 2, "REPL-NEW00001", 75, 60);
+    auto replace = make_replace_order_command("REPL-ORIG0001", 2, "REPL-NEW00001", 75, 60);
     LOB.submit_order(replace);
 
     ASSERT_EQ(size_t(2), events.size());
@@ -1032,7 +1035,7 @@ TEST_F(MatchingEngineTest, ReplaceThatCrossesFullyFillsImmediately) {
 
     // Repriced to cross the resting ask at 60 — should match immediately
     // rather than rest, same as any order whose new price is marketable.
-    auto replace = make_replace_order_command(2, 3, "REPL-BID00002", 50, 60);
+    auto replace = make_replace_order_command("REPL-BID00001", 3, "REPL-BID00002", 50, 60);
     LOB.submit_order(replace);
 
     bool sawExecuted = false;
@@ -1045,7 +1048,7 @@ TEST_F(MatchingEngineTest, ReplaceThatCrossesFullyFillsImmediately) {
 }
 
 TEST_F(MatchingEngineTest, ReplaceWithUnknownExistingIdIsRejected) {
-    auto replace = make_replace_order_command(999, 1000, "REPL-GHOST001", 50, 40);
+    auto replace = make_replace_order_command("REPL-GHOST000", 1000, "REPL-GHOST001", 50, 40);
     LOB.submit_order(replace);
 
     ASSERT_EQ(size_t(1), events.size());
@@ -1061,7 +1064,7 @@ TEST_F(MatchingEngineTest, ReplaceWithOutOfRangePriceIsRejected) {
 
     events.clear();
 
-    auto replace = make_replace_order_command(1, 2, "REPL-NEW00002", 100, 255);
+    auto replace = make_replace_order_command("REPL-ORIG0002", 2, "REPL-NEW00002", 100, 255);
     LOB.submit_order(replace);
 
     ASSERT_EQ(size_t(1), events.size());
@@ -1071,42 +1074,131 @@ TEST_F(MatchingEngineTest, ReplaceWithOutOfRangePriceIsRejected) {
     EXPECT_EQ(Quantity(100), LOB.get_bid_quantity());
 }
 
-// The lookup table has one slot per id below ORDER_ID_LIMIT and the insert path writes it
-// unchecked, so an id past the end has to be refused on every way in, before anything rests.
-TEST_F(MatchingEngineTest, OrderIdWithoutALookupSlotIsRejectedOnEveryPathAndNeverRests) {
-    auto lastSlot = make_enter_order_command(ORDER_ID_LIMIT - 1, "ID-LIMIT00001", 'B', 100, 50, ORDER_TYPE::LIMIT);
-    LOB.submit_order(lastSlot);
+// =====================================================================
+// Live-order tracking — the book finds resting orders by token, keeps only
+// live orders in its index, and puts no limit on order ids
+// =====================================================================
+
+namespace {
+// A distinct printable token per n, like a client's.
+std::array<char, 14> numbered_token(const char* prefix, uint64_t n) {
+    std::array<char, 14> t{};
+    char text[15];
+    std::snprintf(text, sizeof text, "%s%010llu", prefix, static_cast<unsigned long long>(n % 10000000000ULL));
+    std::memcpy(t.data(), text, 14);
+    return t;
+}
+} // namespace
+
+// Ids are never used as an index any more, so any id rests and is found again by its token.
+TEST_F(MatchingEngineTest, AnyOrderIdRestsAndIsCanceledByItsToken) {
+    const OrderId hugeId = std::numeric_limits<OrderId>::max() - 1;
+    auto enter = make_enter_order_command(hugeId, "BIG-ID0000001", 'B', 100, 50, ORDER_TYPE::LIMIT);
+    LOB.submit_order(enter);
     ASSERT_EQ(size_t(1), events.size());
-    EXPECT_EQ(OrderEventType::ACCEPTED, events[0].type) << "the last id with a slot still rests";
+    EXPECT_EQ(OrderEventType::ACCEPTED, events[0].type);
+    EXPECT_EQ(hugeId, events[0].order_id);
+    events.clear();
+
+    auto cancel = make_cancel_order_command(2, INVALID_ORDER_ID, "BIG-ID0000001");
+    LOB.submit_order(cancel);
+    ASSERT_EQ(size_t(1), events.size());
+    EXPECT_EQ(OrderEventType::CANCELED, events[0].type);
+    EXPECT_EQ(hugeId, events[0].order_id);
+    EXPECT_EQ(size_t(0), LOB.live_orders().size());
+}
+
+// What lets a run last indefinitely: however many orders pass through, the index holds only the ones
+// resting, and with a small book it stays at its smallest size.
+TEST_F(MatchingEngineTest, LiveOrderIndexHoldsOnlyRestingOrdersThroughLongChurn) {
+    constexpr uint64_t ORDERS = 300'000; // more than the index's largest table has slots for, many times over
+    for (uint64_t n = 1; n <= ORDERS; ++n) {
+        const auto token = numbered_token("CHN", n);
+        const bool bid = (n & 1) != 0;
+        // Bids rest at 45 and asks at 55; one order in four (n % 8 of 1 or 2) crosses and fills one instead.
+        const Price price = static_cast<Price>(bid ? (n % 8 == 1 ? 56 : 45) : (n % 8 == 2 ? 44 : 55));
+        auto enter = make_enter_order_command(n, token.data(), bid ? 'B' : 'S', 10, price, ORDER_TYPE::LIMIT);
+        enter.firmId = static_cast<FirmId>(bid ? 1 + n % 32 : 33 + n % 32);
+        LOB.submit_order(enter);
+        if (n > 8) { // cancel an older order by token, often one already filled (a no-op then)
+            const auto old = numbered_token("CHN", n - 8);
+            auto cancel = make_cancel_order_command(static_cast<TraceId>(n), INVALID_ORDER_ID, old.data());
+            LOB.submit_order(cancel);
+        }
+        if (n % 4096 == 0) {
+            ASSERT_EQ(LOB.live_orders().size(), static_cast<size_t>(LOB.get_resting_bids() + LOB.get_resting_asks())) << "at order " << n;
+            events.clear();
+            traces.clear();
+        }
+    }
+    EXPECT_LE(LOB.live_orders().size(), size_t(16));
+    EXPECT_EQ(LiveOrderIndex::DEFAULT_MIN_BUCKETS, LOB.live_orders().bucketCount());
+    EXPECT_EQ(0u, LOB.live_orders().resizes());
+}
+
+// A deep book grows the index past its smallest size, and everything in it can still be found and
+// canceled by token while it resizes. Once the book empties, idle time shrinks the index back.
+TEST_F(MatchingEngineTest, EveryRestingOrderStaysReachableWhileTheIndexGrowsAndShrinks) {
+    constexpr uint64_t DEPTH = 40'000; // several times what the smallest table holds
+    for (uint64_t n = 1; n <= DEPTH; ++n) {
+        const auto token = numbered_token("DEP", n);
+        const bool bid = (n & 1) != 0;
+        auto enter = make_enter_order_command(n, token.data(), bid ? 'B' : 'S', 5, static_cast<Price>(bid ? 1 + n % 40 : 60 + n % 40), ORDER_TYPE::LIMIT);
+        LOB.submit_order(enter);
+    }
+    ASSERT_EQ(static_cast<size_t>(DEPTH), LOB.live_orders().size());
+    EXPECT_GT(LOB.live_orders().resizes(), 0u);
+    EXPECT_GT(LOB.live_orders().bucketCount(), LiveOrderIndex::DEFAULT_MIN_BUCKETS);
     events.clear();
     traces.clear();
 
-    auto pastEnd = make_enter_order_command(ORDER_ID_LIMIT, "ID-LIMIT00002", 'B', 100, 51, ORDER_TYPE::LIMIT);
-    LOB.submit_order(pastEnd);
-    ASSERT_EQ(size_t(1), events.size());
-    EXPECT_EQ(OrderEventType::REJECTED, events[0].type);
-    EXPECT_EQ(RejectReason::ORDER_LIMIT_REACHED, events[0].reject_reason);
-    EXPECT_EQ(Price(50), LOB.get_best_bid());
-    EXPECT_EQ(Quantity(100), LOB.get_bid_quantity());
-    EXPECT_EQ(size_t(1), traces.size()) << "no order ever rested, so submit_order must complete the trace";
-    events.clear();
-    traces.clear();
-
-    Order viaOrder(ORDER_ID_LIMIT + 5, FIRM_A, SIDE::ASK, ORDER_TYPE::LIMIT, 70, 10);
-    LOB.submit_order(viaOrder);
-    ASSERT_EQ(size_t(1), events.size());
-    EXPECT_EQ(RejectReason::ORDER_LIMIT_REACHED, events[0].reject_reason);
+    // Cancel in an order unrelated to entry, so lookups land in both tables while a shrink is under way.
+    for (uint64_t k = 0; k < DEPTH; ++k) {
+        const uint64_t n = 1 + (k * 7919) % DEPTH; // 7919 is prime and does not divide DEPTH: a permutation
+        const auto token = numbered_token("DEP", n);
+        auto cancel = make_cancel_order_command(static_cast<TraceId>(k), INVALID_ORDER_ID, token.data());
+        LOB.submit_order(cancel);
+        ASSERT_EQ(size_t(1), events.size()) << "order " << n << " was not found by its token";
+        ASSERT_EQ(OrderEventType::CANCELED, events[0].type);
+        ASSERT_EQ(OrderId(n), events[0].order_id);
+        events.clear();
+        if (k % 3 == 0) LOB.on_idle();
+    }
+    EXPECT_EQ(size_t(0), LOB.live_orders().size());
+    EXPECT_EQ(Quantity(0), LOB.get_bid_quantity());
     EXPECT_EQ(Quantity(0), LOB.get_ask_quantity());
-    events.clear();
-    traces.clear();
+    for (int i = 0; i < 100'000 && LOB.live_orders().resizing(); ++i) LOB.on_idle();
+    EXPECT_FALSE(LOB.live_orders().resizing());
+    EXPECT_EQ(0u, LOB.live_orders().forced_finishes());
+}
 
-    auto replace = make_replace_order_command(ORDER_ID_LIMIT - 1, ORDER_ID_LIMIT, "ID-LIMIT00003", 100, 60);
-    LOB.submit_order(replace);
+// A client that reuses the token of a live order moves the token to the new order, as the gateway's
+// table did before: a cancel by that token reaches the newer order, and the older one, now unreachable by
+// token, still trades and leaves the book cleanly when it fills.
+TEST_F(MatchingEngineTest, ReusedTokenMovesToTheNewerOrder) {
+    auto first = make_enter_order_command(1, "REUSED-TOKEN1", 'B', 10, 40, ORDER_TYPE::LIMIT);
+    first.firmId = FIRM_A;
+    LOB.submit_order(first);
+    auto second = make_enter_order_command(2, "REUSED-TOKEN1", 'B', 10, 45, ORDER_TYPE::LIMIT);
+    second.firmId = FIRM_A;
+    LOB.submit_order(second);
+    EXPECT_EQ(size_t(1), LOB.live_orders().size()) << "one token, one entry";
+    events.clear();
+
+    auto cancel = make_cancel_order_command(3, INVALID_ORDER_ID, "REUSED-TOKEN1");
+    LOB.submit_order(cancel);
     ASSERT_EQ(size_t(1), events.size());
-    EXPECT_EQ(RejectReason::ORDER_LIMIT_REACHED, events[0].reject_reason);
-    EXPECT_EQ(Price(50), LOB.get_best_bid()) << "the original order must be untouched by a rejected replace";
-    EXPECT_EQ(Quantity(100), LOB.get_bid_quantity());
-    EXPECT_EQ(size_t(1), traces.size());
+    EXPECT_EQ(OrderId(2), events[0].order_id) << "the cancel reaches the newer order";
+    EXPECT_EQ(Price(40), LOB.get_best_bid()) << "the older order still rests";
+    events.clear();
+
+    LOB.submit_order(cancel);
+    EXPECT_TRUE(events.empty()) << "the older order can no longer be found by the token";
+
+    Order seller(4, FIRM_B, SIDE::ASK, ORDER_TYPE::LIMIT, 40, 10);
+    LOB.submit_order(seller);
+    EXPECT_EQ(Quantity(0), LOB.get_bid_quantity()) << "the older order still trades";
+    EXPECT_EQ(size_t(0), LOB.live_orders().size());
 }
 
 // Replicas that applied the same commands must hold the same book, and the digest is how that is checked:
@@ -1707,8 +1799,7 @@ bool WaitForPop(SPSCQueue<TCommand, Capacity>& queue, TCommand& out,
 TEST(NetworkIngressPipelineTest, GatewayToReceiverDeliversParsedOrderOverLoopback) {
     SymbolRegistry registry;
     uint16_t expectedStockLocate = registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15101;
@@ -1787,8 +1878,7 @@ bool SendFrameAndCheckConnectionClosed(uint16_t port, const std::vector<char>& f
 TEST(NetworkIngressPipelineTest, BadBodyLengthClosesTheConnection) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15109;
@@ -1817,8 +1907,7 @@ TEST(NetworkIngressPipelineTest, BadBodyLengthClosesTheConnection) {
 TEST(NetworkIngressPipelineTest, UnrecognizedMessageTypeClosesTheConnection) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15110;
@@ -1845,8 +1934,7 @@ TEST(NetworkIngressPipelineTest, UnrecognizedMessageTypeClosesTheConnection) {
 TEST(NetworkIngressPipelineTest, UnknownSymbolIsRejectedNotDisconnected) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST"); // deliberately not registering "NOPE"
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15112;
@@ -1901,8 +1989,7 @@ TEST(NetworkIngressPipelineTest, UnknownSymbolIsRejectedNotDisconnected) {
 TEST(NetworkIngressPipelineTest, OutOfRangePriceIsRejectedNotDisconnected) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15111;
@@ -1960,8 +2047,7 @@ TEST(NetworkIngressPipelineTest, OutOfRangePriceIsRejectedNotDisconnected) {
 TEST(NetworkIngressPipelineTest, OutOfRangeSharesEnterAndReplaceAreRejectedNotDisconnected) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15116;
@@ -2044,13 +2130,14 @@ TEST(NetworkIngressPipelineTest, OutOfRangeSharesEnterAndReplaceAreRejectedNotDi
     gateway.stop();
 }
 
-// The handler mints one id per enter and per replace. At ORDER_ID_LIMIT it must reject instead,
-// without registering the token, and a rejected replace must leave the old token resolving.
-TEST(NetworkIngressPipelineTest, HandlerRejectsInsteadOfMintingAnIdAtTheOrderIdLimit) {
+// The gateway keeps no table of tokens: it mints one id per enter and per replace, from any starting
+// point and without limit, and passes tokens through for the book to resolve. A cancel carries only the
+// token; a replace carries both the token it names and the new one.
+TEST(NetworkIngressPipelineTest, HandlerMintsIdsAndPassesTokensThroughToTheBook) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry, ORDER_ID_LIMIT - 2);
+    const OrderId firstId = std::numeric_limits<OrderId>::max() - 3; // ids never index anything, so none is too big
+    OuchProtocolHandler handler(registry, firstId);
     const char symbol[8] = { 'T', 'E', 'S', 'T', ' ', ' ', ' ', ' ' };
 
     const auto parse = [&](const std::vector<char>& frame) {
@@ -2059,275 +2146,191 @@ TEST(NetworkIngressPipelineTest, HandlerRejectsInsteadOfMintingAnIdAtTheOrderIdL
         return cmd;
     };
 
-    const char tokens[4][14] = { "ID-LIMIT00001", "ID-LIMIT00002", "ID-LIMIT00003", "ID-LIMIT00004" };
-    const auto first = parse(BuildOuchEnterOrderFrame(tokens[0], 'B', 10, symbol, 40));
-    EXPECT_EQ(CommandType::ENTER_ORDER, first.type);
-    EXPECT_EQ(ORDER_ID_LIMIT - 2, first.orderId);
-    const auto second = parse(BuildOuchEnterOrderFrame(tokens[1], 'B', 10, symbol, 40));
-    EXPECT_EQ(CommandType::ENTER_ORDER, second.type);
-    EXPECT_EQ(ORDER_ID_LIMIT - 1, second.orderId) << "the last id with a slot is still minted";
+    const auto enter = parse(BuildOuchEnterOrderFrame("PASS-THRU0001", 'B', 10, symbol, 40));
+    EXPECT_EQ(CommandType::ENTER_ORDER, enter.type);
+    EXPECT_EQ(firstId, enter.orderId);
+    EXPECT_EQ(0, std::memcmp("PASS-THRU0001", enter.orderToken, 14));
 
-    const auto third = parse(BuildOuchEnterOrderFrame(tokens[2], 'B', 10, symbol, 40));
-    EXPECT_EQ(CommandType::INVALID, third.type);
-    EXPECT_EQ(RejectReason::ORDER_LIMIT_REACHED, third.invalidReason);
-    EXPECT_EQ(INVALID_ORDER_ID, orderTokenRegistry.resolve(tokens[2])) << "a rejected enter registers no token";
-
-    const auto replace = parse(BuildOuchReplaceOrderFrame(tokens[1], tokens[3], 10, 45));
-    EXPECT_EQ(CommandType::INVALID, replace.type);
-    EXPECT_EQ(RejectReason::ORDER_LIMIT_REACHED, replace.invalidReason);
-    EXPECT_EQ(INVALID_ORDER_ID, orderTokenRegistry.resolve(tokens[3])) << "a rejected replace registers no new token";
-    EXPECT_EQ(ORDER_ID_LIMIT - 1, orderTokenRegistry.resolve(tokens[1])) << "and the old token still resolves";
-}
-
-// The table stops registering at 7/8 full, which keeps every probe short and ending at an empty slot.
-TEST(OrderTokenRegistryTest, RefusesNewTokensAtTheLoadLimitAndKeepsResolving) {
-    OrderTokenRegistry table(16);
-    EXPECT_EQ(14u, table.capacity());
-
-    const auto tokenFor = [](int n) {
-        std::array<char, 14> token{};
-        std::snprintf(token.data(), token.size(), "TOKEN%08d", n);
-        return token;
-    };
-    for (int n = 1; n <= 14; ++n) {
-        ASSERT_TRUE(table.insert(tokenFor(n).data(), static_cast<OrderId>(n))) << "token " << n;
-    }
-    EXPECT_EQ(14u, table.size());
-
-    EXPECT_FALSE(table.insert(tokenFor(15).data(), 15));
-    EXPECT_EQ(INVALID_ORDER_ID, table.resolve(tokenFor(15).data())) << "a refused token is not registered";
-    EXPECT_EQ(14u, table.size());
-
-    EXPECT_TRUE(table.insert(tokenFor(3).data(), 99)) << "a reused token re-points even at the limit";
-    EXPECT_EQ(99u, table.resolve(tokenFor(3).data()));
-    EXPECT_EQ(14u, table.size());
-
-    EXPECT_EQ(14u, table.resolve(tokenFor(14).data()));
-    EXPECT_EQ(INVALID_ORDER_ID, table.resolve(tokenFor(16).data())) << "a miss still ends at an empty slot";
-}
-
-// A 14-byte order token: `prefix`, then n in decimal zero-padded to 13 characters, then a terminator.
-std::array<char, 14> NumberedToken(const char* prefix, size_t n) {
-    std::array<char, 14> token{};
-    std::memcpy(token.data(), prefix, std::strlen(prefix));
-    for (size_t i = 13; i-- > std::strlen(prefix); n /= 10) token[i] = static_cast<char>('0' + n % 10);
-    return token;
-}
-
-// A table of 2 MiB or more takes the huge-page allocation path (2 MiB-aligned, madvised, zeroed by hand);
-// a smaller one takes the ordinary path. Both must hold exactly what was put in and nothing else.
-TEST(OrderTokenRegistryTest, BehavesTheSameOnTheOrdinaryAndHugePageAllocationPaths) {
-    const auto tokenFor = [](size_t n) { return NumberedToken("TOKEN", n); };
-    for (const size_t buckets : { size_t{ 16 }, size_t{ 1 } << 12, size_t{ 1 } << 17 }) { // 384 B, 96 KiB, 3 MiB
-        SCOPED_TRACE(buckets);
-        OrderTokenRegistry table(buckets);
-        const size_t tokens = table.capacity();
-        for (size_t n = 1; n <= tokens; ++n) {
-            ASSERT_TRUE(table.insert(tokenFor(n).data(), static_cast<OrderId>(n))) << "token " << n;
-        }
-        EXPECT_EQ(tokens, table.size());
-        EXPECT_FALSE(table.insert(tokenFor(tokens + 1).data(), 1)) << "full at 7/8";
-        for (size_t n = 1; n <= tokens; ++n) {
-            ASSERT_EQ(static_cast<OrderId>(n), table.resolve(tokenFor(n).data())) << "token " << n;
-        }
-        for (size_t n = tokens + 1; n <= tokens + 1000; ++n) {
-            ASSERT_EQ(INVALID_ORDER_ID, table.resolve(tokenFor(n).data())) << "a token never inserted must not resolve";
-        }
-    }
-}
-
-// prefetch() is a hint: whatever it is asked about, registered or not, the table afterwards is the table before.
-TEST(OrderTokenRegistryTest, PrefetchChangesNothing) {
-    OrderTokenRegistry table(1 << 12);
-    const auto tokenFor = [](int n) {
-        std::array<char, 14> token{};
-        std::snprintf(token.data(), token.size(), "PREFETCH%05d", n);
-        return token;
-    };
-    for (int n = 1; n <= 1000; ++n) ASSERT_TRUE(table.insert(tokenFor(n).data(), static_cast<OrderId>(n)));
-    for (int n = 1; n <= 2000; ++n) table.prefetch(tokenFor(n).data());
-    EXPECT_EQ(1000u, table.size());
-    for (int n = 1; n <= 1000; ++n) ASSERT_EQ(static_cast<OrderId>(n), table.resolve(tokenFor(n).data()));
-    for (int n = 1001; n <= 2000; ++n) ASSERT_EQ(INVALID_ORDER_ID, table.resolve(tokenFor(n).data()));
-}
-
-// OuchProtocolHandler prefetches the token buckets of the frames queued behind the one it parses. That must
-// change no result. One fixed, randomly chunked byte stream over several connections (the handler is shared by
-// all of them, as in NetworkGateway, and some replays stop early so a look-ahead is left half-used when another
-// connection takes over) is replayed with the look-ahead off, at the default distance and at the maximum. Every
-// parse result, and the token table at the end, must be identical. The stream reuses and mixes up tokens, names
-// an unknown symbol, and is long enough for the small token table to fill, so every path is covered.
-TEST(OuchProtocolHandlerTest, TokenLookAheadChangesNoParseResultAndNoTableContents) {
-    constexpr int CONNECTIONS = 3;
-    constexpr int FRAMES_PER_CONNECTION = 1500;
-    constexpr size_t TOKEN_TABLE_BUCKETS = 1024; // 896 tokens: fills part-way through the stream
-    const char symbol[8] = { 'T', 'E', 'S', 'T', ' ', ' ', ' ', ' ' };
-    const char unknownSymbol[8] = { 'N', 'O', 'P', 'E', ' ', ' ', ' ', ' ' };
-
-    std::mt19937_64 rng(20261101);
-    const auto below = [&](uint64_t n) { return static_cast<size_t>(rng() % n); };
-    const auto tokenFor = [](size_t n) { return NumberedToken("LOOKAHD", n); };
-
-    // One byte stream per connection.
-    size_t minted = 0;
-    const auto anyToken = [&]() { return tokenFor(1 + below(minted + 20)); }; // sometimes one never entered
-    std::vector<std::vector<char>> streams(CONNECTIONS);
-    for (auto& stream : streams) {
-        for (int i = 0; i < FRAMES_PER_CONNECTION; ++i) {
-            std::vector<char> frame;
-            const size_t draw = below(100);
-            const char side = below(2) ? 'B' : 'S';
-            if (draw < 40) {
-                frame = BuildOuchEnterOrderFrame(tokenFor(++minted).data(), side, 10, symbol, 40 + static_cast<uint32_t>(below(20)));
-            } else if (draw < 45) {
-                frame = BuildOuchEnterOrderFrame(anyToken().data(), side, 10, symbol, 45); // a reused (or fresh) token
-            } else if (draw < 48) {
-                frame = BuildOuchEnterOrderFrame(tokenFor(++minted).data(), side, 10, unknownSymbol, 45);
-            } else if (draw < 70) {
-                frame = BuildOuchCancelOrderFrame(anyToken().data(), 0);
-            } else if (draw < 90) {
-                frame = BuildOuchReplaceOrderFrame(anyToken().data(), tokenFor(++minted).data(), 10, 50);
-            } else {
-                frame = BuildOuchReplaceOrderFrame(anyToken().data(), anyToken().data(), 10, 50); // replacement token reused
-            }
-            stream.insert(stream.end(), frame.begin(), frame.end());
-        }
-    }
-    // A complete frame of an unknown message type ends a connection: validateAndParse reports a fatal error.
-    const std::vector<char> unknownType = { 0, 3, 'Z', 0, 0 };
-    streams.back().insert(streams.back().end(), unknownType.begin(), unknownType.end());
-
-    // The schedule: which connection's next bytes arrive, how many, and how many frames get parsed before
-    // control moves on (0 = until the buffer holds no complete frame, as NetworkGateway does).
-    struct Step { int connection; size_t offset; size_t length; unsigned parseLimit; };
-    std::vector<Step> schedule;
-    std::vector<size_t> sent(CONNECTIONS, 0);
-    for (;;) {
-        std::vector<int> open;
-        for (int c = 0; c < CONNECTIONS; ++c) if (sent[c] < streams[c].size()) open.push_back(c);
-        if (open.empty()) break;
-        const int c = open[below(open.size())];
-        const size_t length = std::min(1 + below(300), streams[c].size() - sent[c]);
-        schedule.push_back({ c, sent[c], length, below(2) ? 0u : static_cast<unsigned>(1 + below(4)) });
-        sent[c] += length;
-    }
-
-    struct Result {
-        size_t consumed;
-        CommandType type; RejectReason reason; OrderId orderId, replacementOrderId;
-        std::array<char, 14> token; Price price; Quantity shares; uint32_t stockLocate; char side;
-        bool operator==(const Result&) const = default;
-    };
-    struct Replay { std::vector<Result> results; std::vector<OrderId> table; size_t tableSize; };
-
-    SymbolRegistry registry;
-    registry.registerSymbol("TEST");
-
-    const auto replay = [&](unsigned distance) {
-        OrderTokenRegistry tokens(TOKEN_TABLE_BUCKETS);
-        OuchProtocolHandler handler(registry, tokens, 1, distance);
-        std::vector<std::vector<char>> buffers(CONNECTIONS);
-        std::vector<bool> closed(CONNECTIONS, false);
-        Replay out;
-        const auto drain = [&](int c, unsigned limit) {
-            auto& buf = buffers[c];
-            for (unsigned parsed = 0; !closed[c] && (limit == 0 || parsed < limit); ++parsed) {
-                OuchOrderCommand cmd{};
-                const size_t consumed = handler.validateAndParse(buf.data(), buf.size(), cmd);
-                Result r{};
-                r.consumed = consumed;
-                if (consumed == OuchProtocolHandler::PARSE_FATAL_ERROR) {
-                    out.results.push_back(r);
-                    closed[c] = true; // the gateway closes the connection
-                    return;
-                }
-                if (consumed != 0) {
-                    r.type = cmd.type; r.reason = cmd.invalidReason; r.orderId = cmd.orderId;
-                    r.replacementOrderId = cmd.replacementOrderId; std::memcpy(r.token.data(), cmd.orderToken, 14);
-                    r.price = cmd.price; r.shares = cmd.shares; r.stockLocate = cmd.stockLocate; r.side = cmd.buySellIndicator;
-                }
-                out.results.push_back(r);
-                if (consumed == 0) return;
-                buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(consumed));
-            }
-        };
-        for (const Step& step : schedule) {
-            if (closed[step.connection]) continue;
-            const auto first = streams[step.connection].begin() + static_cast<std::ptrdiff_t>(step.offset);
-            buffers[step.connection].insert(buffers[step.connection].end(), first, first + static_cast<std::ptrdiff_t>(step.length));
-            drain(step.connection, step.parseLimit);
-        }
-        for (int c = 0; c < CONNECTIONS; ++c) drain(c, 0);
-        out.tableSize = tokens.size();
-        for (size_t n = 1; n <= minted + 20; ++n) out.table.push_back(tokens.resolve(tokenFor(n).data()));
-        return out;
-    };
-
-    const Replay off = replay(0);
-    for (const unsigned distance : { OuchProtocolHandler::DEFAULT_PREFETCH_DISTANCE, OuchProtocolHandler::MAX_PREFETCH_DISTANCE }) {
-        SCOPED_TRACE(distance);
-        const Replay on = replay(distance);
-        ASSERT_EQ(off.results.size(), on.results.size());
-        for (size_t i = 0; i < off.results.size(); ++i) {
-            ASSERT_TRUE(off.results[i] == on.results[i]) << "parse result " << i << " differs";
-        }
-        EXPECT_EQ(off.tableSize, on.tableSize);
-        EXPECT_TRUE(off.table == on.table) << "token table contents differ";
-    }
-
-    // The comparison above would pass trivially if the stream never reached the interesting cases.
-    const auto count = [&](const auto& pred) { return std::count_if(off.results.begin(), off.results.end(), pred); };
-    EXPECT_GT(count([](const Result& r) { return r.consumed != 0 && r.consumed != OuchProtocolHandler::PARSE_FATAL_ERROR && r.type == CommandType::ENTER_ORDER; }), 500);
-    EXPECT_GT(count([](const Result& r) { return r.consumed != 0 && r.consumed != OuchProtocolHandler::PARSE_FATAL_ERROR && r.type == CommandType::CANCEL_ORDER; }), 500);
-    EXPECT_GT(count([](const Result& r) { return r.consumed != 0 && r.consumed != OuchProtocolHandler::PARSE_FATAL_ERROR && r.type == CommandType::REPLACE_ORDER; }), 500);
-    EXPECT_GT(count([](const Result& r) { return r.reason == RejectReason::TOKEN_TABLE_FULL; }), 0) << "the stream must fill the token table";
-    EXPECT_EQ(1, count([](const Result& r) { return r.consumed == OuchProtocolHandler::PARSE_FATAL_ERROR; }));
-}
-
-// A full token table must reject an enter or a replace with TOKEN_TABLE_FULL, mint no id, and leave
-// cancels, the old token of a replace and reused tokens working.
-TEST(NetworkIngressPipelineTest, HandlerRejectsInsteadOfDroppingATokenWhenTheTokenTableIsFull) {
-    SymbolRegistry registry;
-    registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry(16);
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
-    const char symbol[8] = { 'T', 'E', 'S', 'T', ' ', ' ', ' ', ' ' };
-
-    const auto parse = [&](const std::vector<char>& frame) {
-        OuchOrderCommand cmd{};
-        EXPECT_EQ(frame.size(), handler.validateAndParse(frame.data(), frame.size(), cmd));
-        return cmd;
-    };
-    const auto tokenFor = [](int n) {
-        std::array<char, 14> token{};
-        std::snprintf(token.data(), token.size(), "TABLEFULL%04d", n);
-        return token;
-    };
-
-    for (int n = 1; n <= 14; ++n) {
-        const auto entered = parse(BuildOuchEnterOrderFrame(tokenFor(n).data(), 'B', 10, symbol, 40));
-        ASSERT_EQ(CommandType::ENTER_ORDER, entered.type) << "order " << n;
-        ASSERT_EQ(static_cast<OrderId>(n), entered.orderId);
-    }
-
-    const auto refused = parse(BuildOuchEnterOrderFrame(tokenFor(15).data(), 'B', 10, symbol, 40));
-    EXPECT_EQ(CommandType::INVALID, refused.type);
-    EXPECT_EQ(RejectReason::TOKEN_TABLE_FULL, refused.invalidReason);
-    EXPECT_EQ(INVALID_ORDER_ID, orderTokenRegistry.resolve(tokenFor(15).data()));
-
-    const auto replace = parse(BuildOuchReplaceOrderFrame(tokenFor(2).data(), tokenFor(16).data(), 10, 45));
-    EXPECT_EQ(CommandType::INVALID, replace.type);
-    EXPECT_EQ(RejectReason::TOKEN_TABLE_FULL, replace.invalidReason);
-    EXPECT_EQ(INVALID_ORDER_ID, orderTokenRegistry.resolve(tokenFor(16).data()));
-    EXPECT_EQ(2u, orderTokenRegistry.resolve(tokenFor(2).data())) << "the order being replaced stays reachable";
-
-    const auto cancel = parse(BuildOuchCancelOrderFrame(tokenFor(3).data(), 0));
+    const auto cancel = parse(BuildOuchCancelOrderFrame("PASS-THRU0001", 0));
     EXPECT_EQ(CommandType::CANCEL_ORDER, cancel.type);
-    EXPECT_EQ(3u, cancel.orderId);
+    EXPECT_EQ(INVALID_ORDER_ID, cancel.orderId) << "the gateway does not know which order the token names";
+    EXPECT_EQ(0, std::memcmp("PASS-THRU0001", cancel.orderToken, 14));
 
-    const auto reused = parse(BuildOuchEnterOrderFrame(tokenFor(4).data(), 'S', 10, symbol, 60));
-    EXPECT_EQ(CommandType::ENTER_ORDER, reused.type);
-    EXPECT_EQ(15u, reused.orderId) << "the refused order and replace consumed no id";
+    const auto replace = parse(BuildOuchReplaceOrderFrame("PASS-THRU0001", "PASS-THRU0002", 10, 45));
+    EXPECT_EQ(CommandType::REPLACE_ORDER, replace.type);
+    EXPECT_EQ(INVALID_ORDER_ID, replace.orderId);
+    EXPECT_EQ(firstId + 1, replace.replacementOrderId) << "a replace mints from the same counter as an enter";
+    EXPECT_EQ(0, std::memcmp("PASS-THRU0001", replace.existingOrderToken, 14));
+    EXPECT_EQ(0, std::memcmp("PASS-THRU0002", replace.orderToken, 14));
+
+    const auto unknown = parse(BuildOuchCancelOrderFrame("NEVER-ENTERED", 0));
+    EXPECT_EQ(CommandType::CANCEL_ORDER, unknown.type) << "an unknown token still goes to the book, which ignores it";
+
+    const auto next = parse(BuildOuchEnterOrderFrame("PASS-THRU0003", 'S', 10, symbol, 60));
+    EXPECT_EQ(firstId + 2, next.orderId) << "cancels mint nothing";
+}
+
+// =====================================================================
+// LiveOrderIndex — the book's token index on its own
+// =====================================================================
+
+namespace {
+std::string index_token(uint64_t v, unsigned salt) {
+    std::string t(14, '\0');
+    std::memcpy(&t[0], &v, sizeof v);
+    t[13] = static_cast<char>(salt);
+    return t;
+}
+} // namespace
+
+TEST(LiveOrderIndexTest, RejectsBucketCountsItCannotUse) {
+    EXPECT_THROW(LiveOrderIndex(100, 16), std::invalid_argument) << "not a power of two";
+    EXPECT_THROW(LiveOrderIndex(64, 4), std::invalid_argument) << "below 8";
+    EXPECT_THROW(LiveOrderIndex(64, 128), std::invalid_argument) << "min above max";
+    EXPECT_NO_THROW(LiveOrderIndex(64, 64)) << "a fixed size is allowed";
+}
+
+// At its largest size the index holds half its slots and refuses the next new token; OrderBook sizes it so
+// that never happens, but it must fail loudly rather than loop or overwrite.
+TEST(LiveOrderIndexTest, RefusesANewTokenWhenFullAtItsLargestSize) {
+    LiveOrderIndex index(16, 8);
+    std::vector<std::string> tokens;
+    auto never = [](LiveOrderIndex::Ref) { return false; };
+    for (unsigned n = 0; n < 8; ++n) {
+        tokens.push_back(index_token(n, 1));
+        index.insert_or_repoint(LiveOrderIndex::tag_of(tokens.back().data()), n, never);
+        index.step(1000);
+    }
+    EXPECT_EQ(size_t(8), index.size());
+    EXPECT_EQ(size_t(16), index.bucketCount());
+    const std::string extra = index_token(99, 1);
+    EXPECT_THROW(index.insert_or_repoint(LiveOrderIndex::tag_of(extra.data()), 99, never), std::logic_error);
+    EXPECT_EQ(size_t(8), index.size());
+}
+
+// The default index is two 8 MB tables on the huge-page allocation path; it starts at its smallest size.
+TEST(LiveOrderIndexTest, DefaultIndexStartsSmallWithRoomForBothPools) {
+    LiveOrderIndex index;
+    EXPECT_EQ(LiveOrderIndex::DEFAULT_MIN_BUCKETS, index.bucketCount());
+    EXPECT_GE(index.capacity(), size_t(2) * BOOK_POOL_SIZE);
+    const std::string t = index_token(7, 3);
+    std::vector<std::string> tokenOf(8);
+    tokenOf[5] = t;
+    auto match = [&](LiveOrderIndex::Ref r) { return tokenOf[r] == t; };
+    index.insert_or_repoint(LiveOrderIndex::tag_of(t.data()), 5, match);
+    const std::size_t at = index.find(LiveOrderIndex::tag_of(t.data()), match);
+    ASSERT_NE(LiveOrderIndex::NOT_FOUND, at);
+    EXPECT_EQ(5u, index.ref_at(at));
+}
+
+// The index against a std::unordered_map model, with tiny tables so that growing, shrinking, erasing in
+// the middle of a copy, wrap-around and token reuse all happen constantly. Every lookup must agree with
+// the model, and once emptied the index must shrink back to its smallest size.
+TEST(LiveOrderIndexTest, AgreesWithAMapThroughRandomGrowthAndShrinkage) {
+    std::uint64_t totalResizes = 0;
+    for (unsigned seed = 1; seed <= 40; ++seed) {
+        SCOPED_TRACE(seed);
+        std::mt19937_64 rng(seed);
+        const std::size_t maxB = std::size_t{ 1 } << (6 + seed % 7); // 64 .. 4096
+        const std::size_t minB = std::size_t{ 1 } << (3 + seed % 3); // 8 .. 32
+        LiveOrderIndex index(maxB, minB);
+        const std::size_t capacity = maxB / 2;
+        const std::size_t poolSize = capacity + 8;
+        std::vector<std::string> tokenOf(poolSize);
+        std::vector<char> used(poolSize, 0);
+        std::vector<LiveOrderIndex::Ref> freeRefs;
+        for (std::size_t r = poolSize; r-- > 0;) freeRefs.push_back(static_cast<LiveOrderIndex::Ref>(r));
+        std::unordered_map<std::string, LiveOrderIndex::Ref> model; // token -> the ref the index must find
+        std::vector<std::string> recent;
+        auto newToken = [&] { return index_token(rng() % (capacity * 3 + 7), seed); };
+        auto matcher = [&](const std::string& t) { return [&, t](LiveOrderIndex::Ref r) { return used[r] && tokenOf[r] == t; }; };
+        auto tagOf = [](const std::string& t) { return LiveOrderIndex::tag_of(t.data()); };
+
+        std::size_t target = 0;
+        for (int k = 0; k < 20000; ++k) {
+            if (k % 2000 == 0) target = rng() % (capacity + 1);
+            const unsigned draw = rng() % 100;
+            const bool wantMore = model.size() < target;
+            if (draw < 5) {
+                index.step(rng() % 6);
+            }
+            else if ((wantMore && draw < 70) || (!wantMore && draw < 25)) {
+                // An order rests, sometimes reusing a recent token (the entry moves to it).
+                if (freeRefs.empty()) continue;
+                const std::string t = (!recent.empty() && rng() % 4 == 0) ? recent[rng() % recent.size()] : newToken();
+                if (!model.count(t) && model.size() >= capacity) continue;
+                const LiveOrderIndex::Ref r = freeRefs.back();
+                freeRefs.pop_back();
+                used[r] = 1;
+                tokenOf[r] = t;
+                index.insert_or_repoint(tagOf(t), r, matcher(t));
+                model[t] = r;
+                recent.push_back(t);
+                if (recent.size() > 64) recent.erase(recent.begin());
+            }
+            else if (draw < 60) {
+                // A cancel: find by token, then erase where it was found.
+                const std::string t = (!recent.empty() && rng() % 2) ? recent[rng() % recent.size()] : newToken();
+                const std::size_t at = index.find(tagOf(t), matcher(t));
+                const auto it = model.find(t);
+                if (it == model.end()) {
+                    ASSERT_EQ(LiveOrderIndex::NOT_FOUND, at);
+                    continue;
+                }
+                ASSERT_NE(LiveOrderIndex::NOT_FOUND, at);
+                ASSERT_EQ(it->second, index.ref_at(at));
+                index.erase_at(at);
+                used[it->second] = 0;
+                freeRefs.push_back(it->second);
+                model.erase(it);
+            }
+            else {
+                // A fill: erase by the order's own tag and ref, which fails if its token moved to a newer order.
+                const auto r = static_cast<LiveOrderIndex::Ref>(rng() % poolSize);
+                if (!used[r]) continue;
+                const std::string t = tokenOf[r];
+                const bool findable = model.count(t) && model[t] == r;
+                ASSERT_EQ(findable, index.erase(tagOf(t), r));
+                if (findable) model.erase(t);
+                used[r] = 0;
+                freeRefs.push_back(r);
+            }
+            ASSERT_EQ(model.size(), index.size());
+            if (k % 997 == 0) {
+                for (const auto& [t, r] : model) {
+                    const std::size_t at = index.find(tagOf(t), matcher(t));
+                    ASSERT_NE(LiveOrderIndex::NOT_FOUND, at);
+                    ASSERT_EQ(r, index.ref_at(at));
+                }
+                ASSERT_GE(index.bucketCount(), minB);
+                ASSERT_LE(index.bucketCount(), maxB);
+            }
+        }
+
+        for (auto it = model.begin(); it != model.end();) {
+            const std::size_t at = index.find(tagOf(it->first), matcher(it->first));
+            ASSERT_NE(LiveOrderIndex::NOT_FOUND, at);
+            index.erase_at(at);
+            it = model.erase(it);
+        }
+        // A shrink starts on an erase; with nothing left to erase, an insert and erase of one entry pokes it.
+        for (int i = 0; i < 100000 && (index.resizing() || index.bucketCount() > minB); ++i) {
+            index.step(64);
+            if (!index.resizing() && index.bucketCount() > minB) {
+                const std::string t = newToken();
+                used[0] = 1;
+                tokenOf[0] = t;
+                index.insert_or_repoint(tagOf(t), 0, matcher(t));
+                index.erase(tagOf(t), 0);
+                used[0] = 0;
+            }
+        }
+        EXPECT_EQ(size_t(0), index.size());
+        EXPECT_EQ(minB, index.bucketCount());
+        EXPECT_EQ(0u, index.forced_finishes()) << "a resize should always finish before the next one is needed";
+        totalResizes += index.resizes();
+    }
+    EXPECT_GT(totalResizes, 100u) << "the test is only worth something if the index resized a lot";
 }
 
 // The egress frame is held inline, so encoding never allocates; this pins its byte layout.
@@ -2365,8 +2368,7 @@ TEST(OrderEventFrameTest, EncodesTheDocumentedLayoutIntoAFixedBuffer) {
 TEST(NetworkIngressPipelineTest, RealOuchFixedPointPriceIsDecodedToCents) {
     SymbolRegistry registry;
     uint16_t expectedStockLocate = registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15113;
@@ -2432,8 +2434,7 @@ TEST(NetworkIngressPipelineTest, RealOuchFixedPointPriceIsDecodedToCents) {
 TEST(NetworkIngressPipelineTest, TimeInForceMapsToOrderType) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15114;
@@ -2482,11 +2483,10 @@ TEST(NetworkIngressPipelineTest, TimeInForceMapsToOrderType) {
     gateway.stop();
 }
 
-TEST(NetworkIngressPipelineTest, ReplaceOrderResolvesExistingIdAndMintsNewOne) {
+TEST(NetworkIngressPipelineTest, ReplaceOrderCarriesBothTokensAndMintsANewId) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15106;
@@ -2530,8 +2530,10 @@ TEST(NetworkIngressPipelineTest, ReplaceOrderResolvesExistingIdAndMintsNewOne) {
     ASSERT_TRUE(WaitForPop(inboundQueue, replaced)) << "REPLACE_ORDER never arrived";
 
     EXPECT_EQ(CommandType::REPLACE_ORDER, replaced.type);
-    EXPECT_EQ(entered.orderId, replaced.orderId)
-        << "the existing token should resolve to the id ENTER_ORDER was assigned";
+    EXPECT_EQ(OrderId(INVALID_ORDER_ID), replaced.orderId)
+        << "the gateway does not resolve the existing token; the book finds the order by it";
+    EXPECT_EQ(0, std::memcmp(existingToken, replaced.existingOrderToken, 14))
+        << "existingOrderToken should carry the token of the order being replaced";
     EXPECT_NE(entered.orderId, replaced.replacementOrderId)
         << "the replacement must get a distinct id, not reuse the original's";
     EXPECT_NE(OrderId(INVALID_ORDER_ID), replaced.replacementOrderId);
@@ -2544,11 +2546,10 @@ TEST(NetworkIngressPipelineTest, ReplaceOrderResolvesExistingIdAndMintsNewOne) {
     gateway.stop();
 }
 
-TEST(NetworkIngressPipelineTest, CancelOrderResolvesExistingTokenToId) {
+TEST(NetworkIngressPipelineTest, CancelOrderCarriesItsTokenToTheBook) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15107;
@@ -2591,19 +2592,18 @@ TEST(NetworkIngressPipelineTest, CancelOrderResolvesExistingTokenToId) {
     ASSERT_TRUE(WaitForPop(inboundQueue, canceled)) << "CANCEL_ORDER never arrived";
 
     EXPECT_EQ(CommandType::CANCEL_ORDER, canceled.type);
-    EXPECT_EQ(entered.orderId, canceled.orderId)
-        << "the token should resolve to the id ENTER_ORDER was assigned, same as CANCEL/REPLACE both rely on";
+    EXPECT_EQ(OrderId(INVALID_ORDER_ID), canceled.orderId)
+        << "the gateway does not resolve the token; the book finds the order by it";
     EXPECT_EQ(0, std::memcmp(orderToken, canceled.orderToken, 14));
 
     receiver.stop();
     gateway.stop();
 }
 
-TEST(NetworkIngressPipelineTest, CancelOrderWithUnknownTokenResolvesToInvalidOrderId) {
+TEST(NetworkIngressPipelineTest, CancelOrderWithUnknownTokenStillReachesTheBook) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15108;
@@ -2637,7 +2637,7 @@ TEST(NetworkIngressPipelineTest, CancelOrderWithUnknownTokenResolvesToInvalidOrd
 
     EXPECT_EQ(CommandType::CANCEL_ORDER, canceled.type);
     EXPECT_EQ(OrderId(INVALID_ORDER_ID), canceled.orderId)
-        << "an unresolvable token should not stall the frame; OrderBook rejects it downstream instead";
+        << "an unknown token should not stall the frame; the book ignores it downstream instead";
 
     receiver.stop();
     gateway.stop();
@@ -2646,8 +2646,7 @@ TEST(NetworkIngressPipelineTest, CancelOrderWithUnknownTokenResolvesToInvalidOrd
 TEST(NetworkIngressPipelineTest, DistinctFirmIdsAllowOuchOrdersToMatch) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15105;
@@ -2850,8 +2849,7 @@ TEST(NetworkIngressPipelineTest, UnrecoverableGapStopsProcessingLiveTraffic) {
 TEST(NetworkIngressPipelineTest, TelemetryIsCapturedConsistentlyAcrossStages) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15103;
@@ -2955,8 +2953,7 @@ struct FakeLeaderCheck {
 TEST(NetworkIngressPipelineTest, GtdCancelServiceFiresScheduledCancelWithinBoundedWindow) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15104;
@@ -3033,8 +3030,7 @@ TEST(NetworkIngressPipelineTest, GtdCancelServiceFiresScheduledCancelWithinBound
 TEST(NetworkIngressPipelineTest, GtdCancelServiceDoesNotFireWhenNotLeader) {
     SymbolRegistry registry;
     registry.registerSymbol("TEST");
-    OrderTokenRegistry orderTokenRegistry;
-    OuchProtocolHandler handler(registry, orderTokenRegistry);
+    OuchProtocolHandler handler(registry);
 
     NetworkConfig config;
     config.ingressListenPort = 15115;

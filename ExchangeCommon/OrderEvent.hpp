@@ -20,9 +20,9 @@ enum class RejectReason : uint8_t {
     INSUFFICIENT_LIQUIDITY,
     PRICE_OUT_OF_RANGE,   // price outside [WORST_BID, WORST_ASK]
     UNKNOWN_SYMBOL,       // ENTER_ORDER named a symbol SymbolRegistry never registered
-    ORDER_LIMIT_REACHED,  // every order id below ORDER_ID_LIMIT has been used
+    ORDER_LIMIT_REACHED,  // retired: order ids no longer run out. Kept so the values after it keep their numbers on the wire
     BOOK_FULL,            // that side of the book has no free slot for the part of the order that would rest
-    TOKEN_TABLE_FULL,     // the gateway's OrderTokenRegistry is at its limit and cannot register the new token
+    TOKEN_TABLE_FULL,     // retired: the gateway no longer keeps a token table. Kept for the wire numbering
 };
 
 struct OrderEvent {

@@ -6,7 +6,6 @@
 #include "OuchProtocolHandler.hpp"
 #include "OrderEvent.hpp"
 #include "SymbolRegistry.hpp"
-#include "OrderTokenRegistry.hpp"
 #include "OuchOrderCommand.hpp"
 #include "NetworkConfig.hpp"
 
@@ -27,7 +26,6 @@ int main(int argc, char** argv) {
     NetworkConfig config;
     std::string sequenceStorePath = "network_sequence_store.dat";
     size_t sequenceStoreCapacity = 1'048'576; // 2^20 slots
-    size_t tokenTableBuckets = OrderTokenRegistry::DEFAULT_BUCKET_COUNT;
     std::vector<std::string> symbols;
 
     for (int i = 1; i < argc; ++i) {
@@ -43,7 +41,6 @@ int main(int argc, char** argv) {
         else if (arg == "--retransmit-port") config.retransmitServerPort = static_cast<uint16_t>(std::stoi(next()));
         else if (arg == "--sequence-store") sequenceStorePath = next();
         else if (arg == "--sequence-store-slots") sequenceStoreCapacity = std::stoull(next());
-        else if (arg == "--token-table-buckets") tokenTableBuckets = std::stoull(next());
         else if (arg == "--symbol") symbols.push_back(next());
         else if (arg == "--egress-ip") config.egressMulticastIp = next();
         else if (arg == "--egress-port") config.egressMulticastPort = static_cast<uint16_t>(std::stoi(next()));
@@ -64,13 +61,8 @@ int main(int argc, char** argv) {
     // rather than rejecting it) instead of erroring, so this is easy to miss.
     if (symbols.empty()) symbols.push_back("TEST");
 
-    // The token table masks with bucketCount - 1 and stops registering at 7/8 full, so it needs a
-    // power of two of at least 8. The sequence store is a ring: its slot count is how many recent
-    // commands a lagging replica can still fetch back through the retransmit server.
-    if (tokenTableBuckets < 8 || (tokenTableBuckets & (tokenTableBuckets - 1)) != 0) {
-        std::cerr << "--token-table-buckets must be a power of two of at least 8, got " << tokenTableBuckets << "\n";
-        return 1;
-    }
+    // The sequence store is a ring: its slot count is how many recent commands a lagging replica can
+    // still fetch back through the retransmit server.
     if (sequenceStoreCapacity == 0) {
         std::cerr << "--sequence-store-slots must be positive.\n";
         return 1;
@@ -86,8 +78,7 @@ int main(int argc, char** argv) {
     for (const auto& symbol : symbols) {
         symbolRegistry.registerSymbol(symbol);
     }
-    OrderTokenRegistry orderTokenRegistry(tokenTableBuckets);
-    OuchProtocolHandler handler(symbolRegistry, orderTokenRegistry);
+    OuchProtocolHandler handler(symbolRegistry);
 
     NetworkGateway<OuchProtocolHandler, OuchOrderCommand> gateway(
         handler, config, sequenceStorePath, sequenceStoreCapacity);

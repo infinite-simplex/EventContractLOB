@@ -36,7 +36,6 @@ struct Harness {
     OrderId nextId{ 1 };
 
     OrderId id() {
-        if (nextId >= ORDER_ID_LIMIT) nextId = 1; // only orders that are still resting need distinct ids
         return nextId++;
     }
     OrderId restAsk(Price price, Quantity quantity) {
