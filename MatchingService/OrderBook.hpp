@@ -172,6 +172,9 @@ public:
     
     [[nodiscard]] bool has_free_slot() const noexcept { return m_free_top != 0; }
 
+    // Orders resting on this side: every pool slot not on the free list.
+    [[nodiscard]] std::size_t resting_count() const noexcept { return BOOK_POOL_SIZE - m_free_top; }
+
     // The caller checks has_free_slot() first and rejects what cannot rest.
     void insert_order(Order& order, OrderEventType eventType = OrderEventType::ACCEPTED) {
         Price p = order.get_price();
@@ -556,6 +559,8 @@ public:
 
     Price get_best_bid() const { return m_bid_book.get_best_price(); }
     Price get_best_ask() const { return m_ask_book.get_best_price(); }
+    std::size_t get_resting_bids() const { return m_bid_book.resting_count(); }
+    std::size_t get_resting_asks() const { return m_ask_book.resting_count(); }
     Price get_bid_ask_spread() const {
         Price ask = get_best_ask();
         Price bid = get_best_bid();

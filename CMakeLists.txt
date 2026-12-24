@@ -17,7 +17,7 @@ include(FetchContent)
 FetchContent_Declare(
   Core
   GIT_REPOSITORY https://github.com/infinite-simplex/DisruptorExchange.git
-  GIT_TAG v0.1.0
+  GIT_TAG v0.1.1
   SOURCE_SUBDIR Core
 )
 FetchContent_MakeAvailable(Core)

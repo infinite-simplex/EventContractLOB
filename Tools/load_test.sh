@@ -8,6 +8,11 @@
 # "tuned" is Core's advice for load: the replicas spin 100 us after each datagram, and the gateway does not
 # print an "[egress]" line per event. Without it Core's defaults run.
 #
+# GATEWAY_ARGS, if set, is appended to the gateway's command line. A run longer than a few seconds at a
+# high rate outgrows the default token table and order ids, so it needs a build configured with a larger
+# -DEVENTCONTRACT_ORDER_ID_LIMIT and, for example:
+#   GATEWAY_ARGS="--token-table-buckets 33554432 --sequence-store-slots 8388608" Tools/load_test.sh 500000 60 build-long tuned
+#
 # Each window holds the commands whose traces completed in that second. The first three windows (the
 # book is still empty) and the last (partial) are left out. For every metric the summary gives, over
 # the remaining windows of both replicas, the median of each window's p50, p99 and p99.99 (with the
@@ -23,6 +28,7 @@ if [ "${4:-}" = "tuned" ]; then
     GATEWAY_FLAGS=(--no-egress-echo)
     REPLICA_FLAGS=(--ingress-spin-us 100)
 fi
+read -r -a EXTRA_GATEWAY_FLAGS <<< "${GATEWAY_ARGS:-}"
 
 NET_BIN="$BUILD_DIR/NetworkService/NetworkServiceApp"
 MATCH_BIN="$BUILD_DIR/MatchingService/MatchingServiceApp"
@@ -48,7 +54,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$NET_BIN" --sequence-store "$WORKDIR/sequence_store.dat" --symbol TEST "${GATEWAY_FLAGS[@]}" > "$WORKDIR/network.log" 2>&1 &
+"$NET_BIN" --sequence-store "$WORKDIR/sequence_store.dat" --symbol TEST "${GATEWAY_FLAGS[@]}" "${EXTRA_GATEWAY_FLAGS[@]}" > "$WORKDIR/network.log" 2>&1 &
 PIDS+=("$!")
 GATEWAY_PID="$!"
 sleep 0.3

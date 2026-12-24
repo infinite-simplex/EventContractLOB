@@ -132,6 +132,8 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(statsIntervalMs));
             std::cout << "[" << replicaId << "] best bid=" << static_cast<int>(book.get_best_bid())
                       << " best ask=" << static_cast<int>(book.get_best_ask())
+                      << " resting bids=" << book.get_resting_bids()
+                      << " asks=" << book.get_resting_asks()
                       << " leader=" << (heartbeatClient.isLeader() ? "yes" : "no")
                       << " epoch=" << heartbeatClient.currentEpoch()
                       << " applied=" << matcher.lastAppliedSeq()

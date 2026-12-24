@@ -5,7 +5,7 @@
 A limit order book for binary-outcome event contracts (priced 0-100),
 speaking real NASDAQ OUCH 4.2 on ingress. Built on top of
 [DisruptorExchange](https://github.com/infinite-simplex/DisruptorExchange)'s
-Disruptor-style pipeline (Core v0.1.0, pinned in `CMakeLists.txt`) —
+Disruptor-style pipeline (Core v0.1.1, pinned in `CMakeLists.txt`) —
 replicated, leader-elected matching with real failover, a sequenced
 memory-mapped log with gap-fill retransmit — via CMake `FetchContent` rather
 than a copy or a submodule.

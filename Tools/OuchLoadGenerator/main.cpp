@@ -117,6 +117,7 @@ int main(int argc, char** argv) {
     }
 
     std::map<char, uint64_t> acks;
+    std::map<int, uint64_t> rejectReasons; // 'J' frames by their last byte, a RejectReason (ExchangeCommon/OrderEvent.hpp)
     std::thread reader([&] {
         std::vector<char> buf;
         char chunk[4096];
@@ -129,6 +130,7 @@ int main(int argc, char** argv) {
                 const size_t frameLen = 2 + ReadBE16(buf.data() + at);
                 if (buf.size() - at < frameLen) break;
                 ++acks[buf[at + 2]];
+                if (buf[at + 2] == 'J') ++rejectReasons[static_cast<unsigned char>(buf[at + frameLen - 1])];
                 at += frameLen;
             }
             buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(at));
@@ -218,5 +220,17 @@ int main(int argc, char** argv) {
     std::printf("acks received:");
     for (const auto& [type, n] : acks) std::printf(" %c=%llu", type, static_cast<unsigned long long>(n));
     std::printf("\n");
+    if (!rejectReasons.empty()) {
+        // Names in RejectReason order (ExchangeCommon/OrderEvent.hpp).
+        static const char* const NAMES[] = { "NONE", "UNKNOWN_ORDER", "INVALID_QUANTITY", "SELF_TRADING_PREVENTION",
+            "INSUFFICIENT_LIQUIDITY", "PRICE_OUT_OF_RANGE", "UNKNOWN_SYMBOL", "ORDER_LIMIT_REACHED", "BOOK_FULL",
+            "TOKEN_TABLE_FULL" };
+        std::printf("rejects by reason:");
+        for (const auto& [reason, n] : rejectReasons) {
+            if (reason < static_cast<int>(std::size(NAMES))) std::printf(" %s=%llu", NAMES[reason], static_cast<unsigned long long>(n));
+            else std::printf(" reason%d=%llu", reason, static_cast<unsigned long long>(n));
+        }
+        std::printf("\n");
+    }
     return 0;
 }

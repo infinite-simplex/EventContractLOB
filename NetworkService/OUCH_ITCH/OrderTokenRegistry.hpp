@@ -47,6 +47,12 @@
 //     frames queued behind the one it is parsing.
 class OrderTokenRegistry {
 public:
+    // Power of 2 for cheap bitwise masking instead of modulo. Holds 1,835,008
+    // tokens, which is about 2.3 million orders when 80% of them mint a token.
+    // NetworkServiceApp's --token-table-buckets overrides it for long runs; each
+    // bucket is 24 bytes, so the default is 48 MB.
+    static constexpr size_t DEFAULT_BUCKET_COUNT = 2'097'152; // 2^21
+
     // bucketCount must be a power of two of at least 8.
     explicit OrderTokenRegistry(size_t bucketCount = DEFAULT_BUCKET_COUNT)
         : m_mask(bucketCount - 1), m_maxEntries(bucketCount / 8 * 7), m_table(allocate(bucketCount)) {}
@@ -136,10 +142,6 @@ private:
     static inline uint64_t hash(const TokenKey& key) noexcept {
         return hash64(key.hi) ^ hash64(key.lo);
     }
-
-    // Power of 2 for cheap bitwise masking instead of modulo. Holds 1,835,008
-    // tokens, which is about 2.3 million orders when 80% of them mint a token.
-    static constexpr size_t DEFAULT_BUCKET_COUNT = 2'097'152; // 2^21
 
     static constexpr size_t HUGE_PAGE_BYTES = 2u << 20;
 
