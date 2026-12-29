@@ -4,6 +4,8 @@
 #include <string_view>
 #include <stdexcept>
 #include <algorithm>
+#include <array>
+#include <bit>
 
 class SymbolRegistry {
 public:
@@ -24,17 +26,13 @@ public:
             throw std::runtime_error("SymbolRegistry allocation limit reached");
         }
 
-        // Reinterpret the characters into a clean 64-bit unsigned int
+        // Nasdaq tickers are space-padded to exactly 8 bytes (e.g. "GE      "). The padded characters,
+        // read as one 64-bit integer in memory order, are the key; lookup() reads the wire's 8 bytes the same way.
+        std::array<char, 8> padded;
+        padded.fill(' ');
+        std::copy_n(symbolStr.data(), std::min(symbolStr.size(), padded.size()), padded.begin());
         SymbolKey key;
-        key.rawBytes = 0;
-        // Nasdaq strings are space-padded to exactly 8 bytes
-        size_t bytesToCopy = std::min(symbolStr.size(), size_t(8));
-        std::memcpy(&key.rawBytes, symbolStr.data(), bytesToCopy);
-
-        // Standard space padding for short tickers (e.g. "GE      ")
-        for (size_t i = bytesToCopy; i < 8; ++i) {
-            reinterpret_cast<char*>(&key.rawBytes)[i] = ' ';
-        }
+        key.rawBytes = std::bit_cast<uint64_t>(padded);
 
         // Insert into flat hash-slot via linear probing
         size_t bucket = hash64(key.rawBytes) & (BUCKET_COUNT - 1);

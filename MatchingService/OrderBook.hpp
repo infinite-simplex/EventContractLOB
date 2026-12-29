@@ -5,6 +5,7 @@
 #include "LiveOrderIndex.hpp"
 #include "OrderEvent.hpp"
 #include <array>
+#include <bit>
 #include <vector>
 #include <memory>
 #include <chrono>
@@ -51,12 +52,12 @@ struct OrderBookBits {
 
     Price find_first_level() const {
         if (m_chunks[0] != 0) {
-            // __builtin_ctzll finds the lowest set bit index (0 to 63)
-            return static_cast<Price>(__builtin_ctzll(m_chunks[0]));
+            // countr_zero counts the zeros below the lowest set bit, which is that bit's index (0 to 63)
+            return static_cast<Price>(std::countr_zero(m_chunks[0]));
         }
 
         if (m_chunks[1] != 0) {
-            auto index = __builtin_ctzll(m_chunks[1]);
+            auto index = std::countr_zero(m_chunks[1]);
             auto global_index = 64 + index;
             return static_cast<Price>((global_index < 101) ? global_index : INVALID_PRICE);
         }
@@ -66,9 +67,8 @@ struct OrderBookBits {
 
     Price find_last_level() const {
         if (m_chunks[1] != 0) {
-            // __builtin_clzll counts leading zeros from the MOST significant bit down;
-            // 63 minus that gives the highest set bit index.
-            auto index = 63 - __builtin_clzll(m_chunks[1]);
+            // bit_width is one more than the index of the highest set bit.
+            auto index = std::bit_width(m_chunks[1]) - 1;
             auto global_index = 64 + index;
 
             if (global_index < 101) {
@@ -77,7 +77,7 @@ struct OrderBookBits {
         }
 
         if (m_chunks[0] != 0) {
-            auto index = 63 - __builtin_clzll(m_chunks[0]);
+            auto index = std::bit_width(m_chunks[0]) - 1;
             return static_cast<Price>(index);
         }
 

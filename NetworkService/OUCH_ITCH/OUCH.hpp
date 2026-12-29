@@ -16,7 +16,7 @@
 // All integer fields are unsigned big-endian (network byte order) on the
 // wire, same as this project's other wire formats — these structs describe
 // field layout only; byte-swapping on read/write is the parser's job (see
-// OuchProtocolHandler's readBE16/readBE32-style helpers).
+// OuchProtocolHandler's readBE16/readBE32 helpers).
 // Timestamp fields are nanoseconds since midnight (local exchange time), and
 // are 8 bytes wide in OUCH — unlike ITCH's 6-byte timestamp.
 

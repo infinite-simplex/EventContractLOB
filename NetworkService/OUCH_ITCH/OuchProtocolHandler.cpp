@@ -1,5 +1,6 @@
 #include "OuchProtocolHandler.hpp"
 #include "OUCH.hpp"
+#include <cstddef>
 
 
 
@@ -61,11 +62,14 @@ namespace {
 // payloadLen == sizeof() the matching struct (messageType byte included).
 // The [2B len] envelope is this project's own transport framing (real OUCH
 // runs over SoupBinTCP, not implemented here) — only what follows msgType
-// is byte-accurate to the real spec. Each case reinterpret_casts the region
-// starting at msgType onto the matching #pragma pack(1) struct, then reads
+// is byte-accurate to the real spec. Each case reads its fields straight
+// from the buffer, at their offsetof in the matching #pragma pack(1) struct:
 // multi-byte fields through readBE16/readBE32 for the wire's big-endianness
 // (this project's own machines are little-endian); char/char[N] fields need
-// no swap.
+// no swap. Casting the buffer to a struct pointer instead would read an
+// object that was never created there, which the standard leaves undefined.
+// Copying the whole frame into a local struct is defined too, but costs a
+// stack copy whose fields then cannot be forwarded from the copy's stores.
 //
 // Error policy, split by whether a command can even be built from the bytes:
 //   - Structurally uninterpretable (wrong length, unrecognized msgType):
@@ -105,13 +109,14 @@ size_t OuchProtocolHandler::validateAndParse(const char* buf, size_t availableLe
         if (payloadLen != sizeof(OUCHEnterOrder)) {
             return PARSE_FATAL_ERROR;
         }
-        const OUCHEnterOrder* wire = reinterpret_cast<const OUCHEnterOrder*>(buf + LENGTH_FIELD_SIZE);
+        using Wire = OUCHEnterOrder;
+        const char* frame = buf + LENGTH_FIELD_SIZE;
 
-        std::memcpy(outCmd.orderToken, wire->orderToken, 14);
-        outCmd.buySellIndicator = wire->buySellIndicator;
-        outCmd.shares = readBE32(reinterpret_cast<const char*>(&wire->shares));
+        std::memcpy(outCmd.orderToken, frame + offsetof(Wire, orderToken), 14);
+        outCmd.buySellIndicator = frame[offsetof(Wire, buySellIndicator)];
+        outCmd.shares = readBE32(frame + offsetof(Wire, shares));
 
-        uint16_t stockLocate = m_symbolRegistry.lookup(wire->stock);
+        uint16_t stockLocate = m_symbolRegistry.lookup(frame + offsetof(Wire, stock));
         if (stockLocate == SymbolRegistry::INVALID_SLOT) {
             // Well-formed frame, invalid content — reject downstream rather
             // than disconnect (see error-policy note above). Bail out here
@@ -124,7 +129,7 @@ size_t OuchProtocolHandler::validateAndParse(const char* buf, size_t availableLe
         }
         outCmd.stockLocate = stockLocate; // widens uint16_t -> uint32_t, fine
 
-        uint32_t wirePrice = readBE32(reinterpret_cast<const char*>(&wire->price));
+        uint32_t wirePrice = readBE32(frame + offsetof(Wire, price));
         Price decodedPrice{};
         if (!decodePrice(wirePrice, decodedPrice)) {
             outCmd.type = CommandType::INVALID;
@@ -139,18 +144,18 @@ size_t OuchProtocolHandler::validateAndParse(const char* buf, size_t availableLe
             return totalFrameLen;
         }
 
-        uint32_t timeInForce = readBE32(reinterpret_cast<const char*>(&wire->timeInForce));
+        uint32_t timeInForce = readBE32(frame + offsetof(Wire, timeInForce));
         outCmd.orderType = mapTimeInForce(timeInForce);
 
         // mpid is a 4-char ASCII firm code, not a numeric id — pack it into
         // a stable integer key the same way SymbolRegistry already packs an
         // 8-byte ticker, rather than standing up a separate firm registry.
-        outCmd.firmId = readBE32(wire->mpid);
+        outCmd.firmId = readBE32(frame + offsetof(Wire, mpid));
 
         // display, capacity, intermarketSweep, minimumQuantity, crossType,
         // customerType are real OUCH fields with no engine feature to
-        // consume them yet — intentionally not read. reinterpret_cast means
-        // there's no manual offset to "skip past" them either.
+        // consume them yet — intentionally not read. Every field is found by
+        // offsetof, so there's no manual offset to "skip past" them either.
 
         outCmd.orderId = m_nextOrderId++;
 
@@ -162,10 +167,11 @@ size_t OuchProtocolHandler::validateAndParse(const char* buf, size_t availableLe
         if (payloadLen != sizeof(OUCHCancelOrder)) {
             return PARSE_FATAL_ERROR;
         }
-        const OUCHCancelOrder* wire = reinterpret_cast<const OUCHCancelOrder*>(buf + LENGTH_FIELD_SIZE);
+        using Wire = OUCHCancelOrder;
+        const char* frame = buf + LENGTH_FIELD_SIZE;
 
-        std::memcpy(outCmd.orderToken, wire->orderToken, 14);
-        outCmd.shares = readBE32(reinterpret_cast<const char*>(&wire->shares)); // 0 = cancel all remaining
+        std::memcpy(outCmd.orderToken, frame + offsetof(Wire, orderToken), 14);
+        outCmd.shares = readBE32(frame + offsetof(Wire, shares)); // 0 = cancel all remaining
 
         // The book finds the order by token, and a token with no resting
         // order is a no-op there: a cancel racing a fill or an earlier cancel
@@ -184,17 +190,18 @@ size_t OuchProtocolHandler::validateAndParse(const char* buf, size_t availableLe
         if (payloadLen != sizeof(OUCHReplaceOrder)) {
             return PARSE_FATAL_ERROR;
         }
-        const OUCHReplaceOrder* wire = reinterpret_cast<const OUCHReplaceOrder*>(buf + LENGTH_FIELD_SIZE);
+        using Wire = OUCHReplaceOrder;
+        const char* frame = buf + LENGTH_FIELD_SIZE;
 
         // The book finds the existing order by token and rejects a replace
         // whose token has no resting order, same as CANCEL_ORDER.
         outCmd.orderId = INVALID_ORDER_ID;
-        std::memcpy(outCmd.existingOrderToken, wire->existingOrderToken, 14);
-        std::memcpy(outCmd.orderToken, wire->replacementOrderToken, 14); // the NEW token
+        std::memcpy(outCmd.existingOrderToken, frame + offsetof(Wire, existingOrderToken), 14);
+        std::memcpy(outCmd.orderToken, frame + offsetof(Wire, replacementOrderToken), 14); // the NEW token
 
-        outCmd.shares = readBE32(reinterpret_cast<const char*>(&wire->shares));
+        outCmd.shares = readBE32(frame + offsetof(Wire, shares));
 
-        uint32_t wirePrice = readBE32(reinterpret_cast<const char*>(&wire->price));
+        uint32_t wirePrice = readBE32(frame + offsetof(Wire, price));
         Price decodedPrice{};
         if (!decodePrice(wirePrice, decodedPrice)) {
             outCmd.type = CommandType::INVALID;
